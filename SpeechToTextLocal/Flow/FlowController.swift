@@ -1,0 +1,636 @@
+import AVFoundation
+import DictationKit
+import Foundation
+import SwiftUI
+import ThumbFreeCore
+
+/// How the keyboard used the last result.
+struct DeliveryNote: Equatable {
+    let requestID: UUID
+    let delivery: FlowCommand.Delivery
+    let at: Date
+}
+
+/// A dictation the app runs itself: the dictation pad's, or "Dictate to clipboard".
+struct AppDictation: Equatable {
+    let requestID: UUID
+    let source: String
+}
+
+/// The flow session in the app: runs `FlowSessionMachine` with the real microphone, models, App Group mailbox and
+/// Darwin notifications. While a session is on, the audio session keeps the app running in the background (as a voice
+/// recorder does), and only the audio between the keyboard's start and stop is transcribed.
+@MainActor
+final class FlowController: ObservableObject {
+    static let shared = FlowController()
+
+    /// The session as the keyboard sees it (updated after every event).
+    @Published private(set) var state: FlowSnapshot
+    @Published private(set) var settings: FlowSettings
+    @Published private(set) var activeOwner: DictationOwner?
+    @Published private(set) var micPermission: AVAudioApplication.recordPermission
+    /// Bumped when History changes.
+    @Published private(set) var historyRevision = 0
+    @Published private(set) var lastEnd: FlowEndReason?
+    @Published private(set) var lastDelivery: DeliveryNote?
+    @Published private(set) var loadedModelID: String?
+    @Published private(set) var modelError: String?
+    /// A link the app was opened with, for the screens to show (setup, History, Dictate to clipboard).
+    @Published var pendingRoute: FlowURL.Route?
+    /// The app's own dictation in progress (the pad, the clipboard), so its screen can follow its words.
+    @Published private(set) var appDictation: AppDictation?
+    /// The last "Dictate to clipboard" result, for its screen.
+    @Published private(set) var clipboardResult: DictationResult?
+
+    let engine: SpeechEngine
+    let host: EngineHost
+    let settingsStore: SettingsStore
+    let history: HistoryStore
+    let mailbox: FlowMailbox
+    private var machine: FlowSessionMachine
+    private let audio = AudioPipeline()
+    private var recorder: DictationRecorder?
+    private var appSources: [UUID: String] = [:]
+    private var waiters: [UUID: CheckedContinuation<DictationResult, Never>] = [:]
+    private var observation: DarwinNotifier.Observation?
+    private var timer: Timer?
+    private var preload: Task<Void, Never>?
+    private var clipboardTask: Task<DictationResult, Never>?
+    private(set) var isAppActive = true
+
+    static let micOffMessage = "Microphone access is off. Turn it on in Settings › Speech To Text Local."
+
+    init(engine: SpeechEngine = SpeechEngines.make(), settingsStore: SettingsStore = .shared, paths: FlowPaths = .shared) {
+        self.engine = engine
+        host = EngineHost(engine: engine)
+        self.settingsStore = settingsStore
+        history = HistoryStore(url: paths.history)
+        mailbox = FlowMailbox(paths: paths)
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "ResetState") {
+            settingsStore.reset()
+            HistoryStore(url: paths.history).clear()
+        }
+
+        if let file = UserDefaults.standard.string(forKey: "DebugAudioFile") {
+            settingsStore.debugAudioFile = file
+        }
+        #endif
+
+        let settings = settingsStore.load()
+        self.settings = settings
+        machine = FlowSessionMachine(
+            language: settings.language, engineName: engine.name, idleTimeout: settings.sessionIdleSeconds,
+            maxDictation: settings.maxDictation, now: Date())
+        state = machine.snapshot
+        micPermission = AVAudioApplication.shared.recordPermission
+        audio.tap.onLevel = { [weak self] level in
+            MainActor.assumeIsolated { self?.levelChanged(level) }
+        }
+
+        audio.onInterruption = { [weak self] in self?.interrupted($0) }
+        // Commands left from before the app started are stale: their keyboard has given up.
+        mailbox.clearInbox()
+        publish(.state)
+        observation = DarwinNotifier.shared.observe(FlowSignal.keyboardToApp) { [weak self] _ in
+            MainActor.assumeIsolated { self?.drainInbox() }
+        }
+
+        timer = Timer.scheduledTimer(withTimeInterval: FlowTiming.heartbeatInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    // MARK: What the screens use
+
+    var hasSession: Bool { machine.session != nil }
+    var models: [SpeechModelInfo] { engine.models }
+    var usesTestAudio: Bool { audio.usesTestAudio }
+
+    func model(for language: SpeechLanguage) -> SpeechModelInfo? {
+        SpeechEngines.model(engine, language: language, tier: settings.tier(for: language))
+    }
+
+    func startSession() {
+        lastEnd = nil
+        send(.startSession(now: Date()))
+    }
+
+    func endSession() {
+        send(.endSession(.user, now: Date()))
+    }
+
+    func open(_ url: URL) {
+        guard let route = FlowURL.route(url) else { return }
+        Log.flow.info("opened with \(url.absoluteString, privacy: .public)")
+        switch route {
+        case .startSession:
+            // From the keyboard's "Start session" or the Action button: the session screen says to go back.
+            pendingRoute = .startSession
+            startSession()
+        case .endSession:
+            endSession()
+        case .dictateToClipboard:
+            Task { await dictateToClipboard() }
+        case .setup, .history:
+            pendingRoute = route
+        }
+    }
+
+    /// Changes settings: saved at once (only what changed, so the keyboard's language key is never overwritten), and
+    /// the session follows.
+    func updateSettings(_ change: (inout FlowSettings) -> Void) {
+        var new = settings
+        change(&new)
+        guard new != settings else { return }
+        let old = settings
+        settingsStore.save(new, changedFrom: old)
+        settings = new
+        settingsChanged(from: old)
+    }
+
+    func reloadSettings() {
+        let stored = settingsStore.load()
+        guard stored != settings else { return }
+        let old = settings
+        settings = stored
+        settingsChanged(from: old)
+    }
+
+    func requestMicPermission() async -> Bool {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            micPermission = .granted
+            return true
+        case .denied:
+            micPermission = .denied
+            return false
+        default:
+            let granted = await AVAudioApplication.requestRecordPermission()
+            micPermission = AVAudioApplication.shared.recordPermission
+            return granted
+        }
+    }
+
+    func sceneBecameActive() {
+        isAppActive = true
+        reloadSettings()
+        micPermission = AVAudioApplication.shared.recordPermission
+        historyRevision += 1
+        drainInbox()
+        send(.tick(now: Date()))
+    }
+
+    func sceneEnteredBackground() {
+        isAppActive = false
+        if let active = machine.active, active.owner == .app, !active.stopping {
+            // A dictation in the app ends when the app is left: what was said is kept.
+            send(.command(.stop(active.progress.requestID), from: .app, now: Date()))
+        }
+
+        if machine.session == nil {
+            if machine.active == nil {
+                audio.stop()
+                preload?.cancel()
+                let host = self.host
+                Task { await host.unload() }
+                loadedModelID = nil
+            }
+        } else if machine.active == nil {
+            // iOS allows no GPU work in the background: the model moves to the CPU now, not at the next dictation.
+            preloadModel()
+        }
+    }
+
+    // MARK: Dictations in the app (the dictation pad, "Dictate to clipboard")
+
+    /// A dictation in the app, from start to its text: stopped by `stopAppDictation()`, by a pause after speech
+    /// (`autoStop`), or at the length limit. Refused while the keyboard is dictating.
+    func dictateInApp(source: String, autoStop: Bool) async -> DictationResult {
+        let id = UUID()
+        if AudioPipeline.testAudioURL == nil, !(await requestMicPermission()) {
+            return DictationResult(requestID: id, outcome: .failed, error: Self.micOffMessage, finishedAt: Date())
+        }
+
+        appSources[id] = source
+        let result = await withCheckedContinuation { continuation in
+            waiters[id] = continuation
+            appDictation = AppDictation(requestID: id, source: source)
+            send(.command(.start(id, language: settings.language, hostID: nil), from: .app, now: Date()))
+            guard machine.active?.progress.requestID == id else {
+                appSources[id] = nil
+                waiters[id] = nil
+                let refused = machine.lastResult?.requestID == id ? machine.lastResult : nil
+                continuation.resume(returning: refused ?? DictationResult(
+                    requestID: id, outcome: .failed, error: "Can't dictate right now.", finishedAt: Date()))
+                return
+            }
+
+            if autoStop {
+                stopAtPause(id)
+            }
+        }
+
+        if appDictation?.requestID == id {
+            appDictation = nil
+        }
+
+        return result
+    }
+
+    /// "Dictate to clipboard" (the shortcut, the link): records until a pause after speech, then copies the text.
+    /// Asked again while it runs, it waits for the same dictation.
+    @discardableResult
+    func dictateToClipboard() async -> DictationResult {
+        pendingRoute = .dictateToClipboard
+        if let running = clipboardTask {
+            return await running.value
+        }
+
+        clipboardResult = nil
+        let task = Task { await self.dictateInApp(source: HistoryStore.sourceClipboard, autoStop: true) }
+        clipboardTask = task
+        let result = await task.value
+        clipboardTask = nil
+        if result.outcome == .text {
+            UIPasteboard.general.string = result.text
+        }
+
+        clipboardResult = result
+        return result
+    }
+
+    func stopAppDictation() {
+        guard let active = machine.active, active.owner == .app, !active.stopping else { return }
+        send(.command(.stop(active.progress.requestID), from: .app, now: Date()))
+    }
+
+    func cancelAppDictation() {
+        guard let active = machine.active, active.owner == .app else { return }
+        send(.command(.cancel(active.progress.requestID), from: .app, now: Date()))
+    }
+
+    /// "Dictate to clipboard": stops 1.2 s after the speech ends (or after 15 s of nothing said).
+    private func stopAtPause(_ id: UUID) {
+        Task { [weak self] in
+            let started = Date()
+            var heard = false
+            let vad = EnergyVAD()
+            while true {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self, let active = self.machine.active, active.progress.requestID == id, !active.stopping
+                else { return }
+                guard let recorder = self.recorder, recorder.config.requestID == id else { continue }
+                let count = recorder.buffer.count
+                let recent = recorder.buffer.samples(from: max(0, count - 16_000 * 4))
+                heard = heard || vad.hasSpeech(recent)
+                let elapsed = Date().timeIntervalSince(started)
+                if (heard && elapsed > 1.5 && vad.trailingSilence(recent) >= 1.2) || (!heard && elapsed > 15) {
+                    self.stopAppDictation()
+                    return
+                }
+            }
+        }
+    }
+
+    // MARK: History
+
+    func deleteHistory(_ item: HistoryItem) {
+        history.delete(item)
+        historyRevision += 1
+    }
+
+    func clearHistory() {
+        history.clear()
+        historyRevision += 1
+    }
+
+    // MARK: The machine
+
+    @discardableResult
+    private func send(_ event: FlowEvent) -> [FlowEffect] {
+        let effects = machine.handle(event)
+        let snapshot = machine.snapshot
+        if snapshot != state {
+            state = snapshot
+        }
+
+        if activeOwner != machine.active?.owner {
+            activeOwner = machine.active?.owner
+        }
+
+        for effect in effects {
+            apply(effect)
+        }
+
+        return effects
+    }
+
+    private func apply(_ effect: FlowEffect) {
+        switch effect {
+        case .prepareSession:
+            Task { await prepareSession() }
+        case .tearDownSession(let reason):
+            tearDown(reason)
+        case .beginRecording(let requestID, let language):
+            beginRecording(requestID, language)
+        case .finishRecording(let requestID):
+            finishRecording(requestID)
+        case .cancelRecording(let requestID):
+            cancelRecording(requestID)
+        case .switchLanguage(let language):
+            languageSwitched(language)
+        case .deliver(let result, let owner):
+            deliver(result, owner)
+        case .acknowledged(let requestID, let delivery):
+            Log.flow.info("keyboard: \(delivery.rawValue, privacy: .public)")
+            lastDelivery = DeliveryNote(requestID: requestID, delivery: delivery, at: Date())
+        case .publish(let signal):
+            publish(signal)
+        }
+    }
+
+    private func publish(_ signal: FlowSignal) {
+        do {
+            try mailbox.writeSnapshot(machine.snapshot)
+        } catch {
+            Log.flow.error("couldn't write the snapshot: \(error.localizedDescription, privacy: .public)")
+        }
+
+        DarwinNotifier.shared.post(signal)
+    }
+
+    private func tick() {
+        drainInbox()
+        send(.tick(now: Date()))
+    }
+
+    func drainInbox() {
+        for command in mailbox.receive() {
+            if command.kind == .start || command.kind == .setLanguage {
+                reloadSettings()
+            }
+
+            Log.flow.info("keyboard → \(command.kind.rawValue, privacy: .public)")
+            send(.command(command, from: .keyboard, now: Date()))
+        }
+    }
+
+    private func levelChanged(_ level: Float) {
+        guard let active = machine.active, !active.stopping else { return }
+        send(.level(level, now: Date()))
+    }
+
+    private var allowGPU: Bool { isAppActive && machine.session == nil }
+
+    private func prepareSession() async {
+        if AudioPipeline.testAudioURL == nil, !(await requestMicPermission()) {
+            send(.sessionFailed(message: Self.micOffMessage, now: Date()))
+            return
+        }
+
+        guard machine.session != nil else { return }
+        do {
+            try audio.start()
+        } catch {
+            Log.audio.error("audio didn't start: \(error.localizedDescription, privacy: .public)")
+            send(.sessionFailed(message: "The microphone didn't start: \(error.localizedDescription)", now: Date()))
+            return
+        }
+
+        send(.sessionReady(now: Date()))
+        preloadModel()
+    }
+
+    /// Loads the session language's model before a dictation needs it.
+    private func preloadModel() {
+        guard let model = model(for: machine.language) else { return }
+        let allowGPU = self.allowGPU
+        let host = self.host
+        preload?.cancel()
+        modelError = nil
+        if loadedModelID != model.id {
+            send(.status("Loading \(model.language.title)…"))
+        }
+
+        preload = Task { [weak self] in
+            do {
+                try await host.ensureLoaded(model, allowGPU: allowGPU)
+                guard let self, !Task.isCancelled else { return }
+                self.loadedModelID = model.id
+                self.send(.status(nil))
+                self.send(.modelLoaded(label: model.label, language: model.language))
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.loadedModelID = nil
+                self.modelError = DictationRecorder.describe(error)
+                self.send(.status("Couldn't load \(model.label): \(DictationRecorder.describe(error))"))
+            }
+        }
+    }
+
+    private func tearDown(_ reason: FlowEndReason) {
+        lastEnd = reason
+        Log.flow.info("session ended: \(reason.rawValue, privacy: .public)")
+        guard !machine.needsAudio else { return }
+        audio.stop()
+        if !isAppActive {
+            preload?.cancel()
+            loadedModelID = nil
+            let host = self.host
+            Task { await host.unload() }
+        }
+    }
+
+    private func beginRecording(_ requestID: UUID, _ language: SpeechLanguage) {
+        if let old = recorder {
+            audio.tap.detach(old.buffer)
+            Task { await old.cancel() }
+            recorder = nil
+        }
+
+        guard let model = model(for: language) else {
+            fail(requestID, "There's no \(language.title) model in this build.")
+            return
+        }
+
+        do {
+            try audio.start()
+        } catch {
+            fail(requestID, "The microphone didn't start: \(error.localizedDescription)")
+            return
+        }
+
+        audio.rewind()
+        let config = DictationRecorder.Config(
+            requestID: requestID, model: model, vocabulary: settings.vocabulary, typeAsISpeak: settings.typeAsISpeak,
+            livePreview: settings.livePreview, allowGPU: allowGPU, maxSeconds: settings.maxDictation)
+        let recorder = DictationRecorder(config: config, host: host) { [weak self] phrases, partial in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    _ = self?.send(.progress(requestID: requestID, phrases: phrases, partial: partial, now: Date()))
+                }
+            }
+        }
+
+        self.recorder = recorder
+        audio.tap.attach(recorder.buffer)
+        Task { await recorder.start() }
+        Log.flow.info("dictating with \(model.id, privacy: .public) (gpu \(config.allowGPU))")
+    }
+
+    private func fail(_ requestID: UUID, _ message: String) {
+        let progress = machine.active?.progress
+        send(.finished(
+            DictationResult(
+                requestID: requestID, outcome: .failed, hostID: progress?.hostID, error: message, finishedAt: Date()),
+            now: Date()))
+    }
+
+    private func finishRecording(_ requestID: UUID) {
+        guard let recorder, recorder.config.requestID == requestID else {
+            fail(requestID, "Nothing was recorded.")
+            return
+        }
+
+        let progress = machine.active?.progress
+        Task { [weak self] in
+            // The last words are still on their way from the microphone.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            self?.audio.tap.detach(recorder.buffer)
+            let outcome = await recorder.finish()
+            guard let self else { return }
+            if self.recorder === recorder {
+                self.recorder = nil
+            }
+
+            let result = DictationResults.make(
+                outcome, requestID: requestID, progress: progress, settings: self.settings,
+                modelLabel: recorder.config.model.label, now: Date())
+            Log.flow.info("dictation done: \(result.outcome.rawValue, privacy: .public)")
+            self.send(.finished(result, now: Date()))
+            if !self.machine.needsAudio {
+                self.audio.stop()
+            }
+        }
+    }
+
+    private func cancelRecording(_ requestID: UUID) {
+        if let recorder, recorder.config.requestID == requestID {
+            audio.tap.detach(recorder.buffer)
+            self.recorder = nil
+            Task { await recorder.cancel() }
+        }
+
+        if let waiter = waiters.removeValue(forKey: requestID) {
+            appSources[requestID] = nil
+            let result = machine.lastResult?.requestID == requestID ? machine.lastResult : nil
+            waiter.resume(returning: result ?? DictationResult(
+                requestID: requestID, outcome: .cancelled, finishedAt: Date()))
+        }
+
+        if !machine.needsAudio {
+            audio.stop()
+        }
+    }
+
+    private func languageSwitched(_ language: SpeechLanguage) {
+        if settings.language != language {
+            let old = settings
+            settings.language = language
+            settingsStore.save(settings, changedFrom: old)
+        }
+
+        if machine.session != nil && machine.active == nil {
+            preloadModel()
+        }
+    }
+
+    private func settingsChanged(from old: FlowSettings) {
+        machine.idleTimeout = settings.sessionIdleSeconds
+        machine.maxDictation = settings.maxDictation
+        if old.keepHistory && !settings.keepHistory {
+            history.clear()
+            historyRevision += 1
+        }
+
+        if settings.language != machine.language {
+            send(.command(.setLanguage(settings.language), from: .app, now: Date()))
+        } else if settings.tier(for: settings.language) != old.tier(for: settings.language),
+                  machine.session != nil, machine.active == nil {
+            preloadModel()
+        }
+
+        send(.tick(now: Date()))
+    }
+
+    private func deliver(_ result: DictationResult, _ owner: DictationOwner) {
+        if result.outcome == .text, settings.keepHistory, !result.text.isEmpty {
+            let source = owner == .keyboard
+                ? HistoryStore.sourceKeyboard : appSources[result.requestID] ?? HistoryStore.sourcePad
+            history.add(result.text, source: source)
+            historyRevision += 1
+        }
+
+        appSources[result.requestID] = nil
+        waiters.removeValue(forKey: result.requestID)?.resume(returning: result)
+    }
+
+    private func interrupted(_ event: AudioPipeline.Interruption) {
+        switch event {
+        case .began:
+            Log.audio.info("interrupted")
+            if let active = machine.active, !active.stopping {
+                // A call or Siri took the microphone: what was said so far is finished and kept.
+                send(.command(.stop(active.progress.requestID), from: active.owner, now: Date()))
+            }
+
+            send(.status("Paused: another app is using the microphone."))
+        case .ended, .servicesReset:
+            guard machine.needsAudio else { return }
+            do {
+                try audio.restart()
+                send(.status(nil))
+            } catch {
+                Log.audio.error("couldn't resume: \(error.localizedDescription, privacy: .public)")
+                if machine.session != nil {
+                    send(.endSession(.interrupted, now: Date()))
+                }
+            }
+        }
+    }
+}
+
+/// A recorder's outcome as the result the keyboard and History get.
+enum DictationResults {
+    static func make(
+        _ outcome: RecorderOutcome,
+        requestID: UUID,
+        progress: DictationProgress?,
+        settings: FlowSettings,
+        modelLabel: String,
+        now: Date
+    ) -> DictationResult {
+        let duration = progress.map { now.timeIntervalSince($0.startedAt) } ?? 0
+        let hostID = progress?.hostID
+        switch outcome {
+        case .text(let phrases):
+            let ended = DictationText.endingSentence(phrases, formatter: DictationFormatter(settings.dictationOptions))
+            let text = DictationText.plainText(ended, settings: settings)
+            return DictationResult(
+                requestID: requestID, outcome: text.isEmpty ? .empty : .text, phrases: text.isEmpty ? [] : ended,
+                text: text, hostID: hostID, finishedAt: now, duration: duration, modelLabel: modelLabel)
+        case .empty:
+            return DictationResult(
+                requestID: requestID, outcome: .empty, hostID: hostID, finishedAt: now, duration: duration,
+                modelLabel: modelLabel)
+        case .cancelled:
+            return DictationResult(
+                requestID: requestID, outcome: .cancelled, hostID: hostID, finishedAt: now, duration: duration)
+        case .failed(let message):
+            return DictationResult(
+                requestID: requestID, outcome: .failed, hostID: hostID, error: message, finishedAt: now,
+                duration: duration, modelLabel: modelLabel)
+        }
+    }
+}
