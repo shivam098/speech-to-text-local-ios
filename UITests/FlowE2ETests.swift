@@ -281,6 +281,27 @@ final class FlowE2ETests: XCTestCase {
         shortcuts.otherElements[title].buttons.firstMatch
     }
 
+    /// Settings › Acknowledgements: the engines' versions and the engines' and models' licence notices.
+    func testAcknowledgements() throws {
+        launchApp()
+        openTab("Settings")
+        let link = app.buttons["settings.acknowledgements"]
+        for _ in 0..<5 where !link.isHittable {
+            app.swipeUp()
+        }
+
+        link.tap()
+        let notices = app.textViews["acknowledgements.text"]
+        XCTAssertTrue(notices.waitForExistence(timeout: 10), "no Acknowledgements")
+        let text = notices.value as? String ?? ""
+        for name in ["whisper.cpp", "sherpa-onnx", "ONNX Runtime", "Parakeet", "Kroko", "Hindi2Hinglish", "Silero"] {
+            XCTAssertTrue(text.contains(name), "the notices don't mention \(name)")
+        }
+
+        XCTAssertTrue(app.staticTexts["whisper.cpp"].exists, "no whisper.cpp version")
+        screenshot("22-acknowledgements")
+    }
+
     // MARK: Every model
 
     func testModel1EnglishFast() throws {

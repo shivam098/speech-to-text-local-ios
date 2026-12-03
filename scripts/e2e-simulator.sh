@@ -2,8 +2,8 @@
 # The end-to-end check on a simulator: adds the keyboard in Settings (with Full Access), starts a flow session in the
 # app, dictates with the keyboard into Contacts (English, then Hindi + English), checks a dictation finished in another
 # app goes to History, that the keyboard starts a session when the app is gone, Dictate to clipboard, the keyboard's
-# ✕, undo, History and keys, the in-app dictation pad and the App Shortcuts. Then each of the five models
-# (testModel1…5) in the pad and with the keyboard.
+# ✕, undo, History and keys, the in-app dictation pad, the App Shortcuts and the Acknowledgements. Then each of the
+# five models (testModel1…5) in the pad and with the keyboard.
 #
 # The DEBUG app plays sound files made here with `say` instead of the microphone, so every run hears the same speech.
 #
