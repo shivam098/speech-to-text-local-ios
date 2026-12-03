@@ -19,19 +19,25 @@ every voice keyboard, the work is split:
 - **Paused.** A call, Siri, or a microphone that stops when the audio route changes pauses the session: what was said
   so far is still written and kept, and no dictation starts (keyboard, pad or clipboard) until the microphone is back.
   It comes back on its own when the interruption ends, or with "Try the microphone again"; if it can't, the session
-  ends.
+  ends. A retry after a lost route belongs to that loss: a newer interruption (a call) cancels it, and the microphone
+  is tried again only once that interruption has ended. A microphone that won't start again never costs a dictation
+  already recorded: it's written and delivered first, and the failure is reported on its own.
 - **The keyboard is a button and a text inserter.** Mic → listening (level, timer, the words so far) → ✓ types the
   text through `textDocumentProxy`, ✕ throws it away. Also: space, delete (hold to repeat), return, the globe key
   (when iOS doesn't show its own), EN / HI+EN, undo the last dictation, and History (the newest 20; tap one to type
-  it). Text is typed only into the text box the dictation was started in. Undo and ✕ delete typed words only in
-  that text box, when all of them are right before the cursor and the text around them is as it was; otherwise they
-  leave everything as it is and say so ("The text around the cursor changed…").
+  it). Text is typed only into the text box the dictation was started in. Undo and ✕ delete typed words only where
+  they were typed: in that text box, with the text around the cursor exactly as the keyboard's last insert left it.
+  Anything else that moves the cursor or changes the text (a tap in the text, a key, iOS reporting a change, putting
+  the keyboard away) ends undo for good, and ✕ then leaves the words already typed ("The cursor moved or the text
+  changed…").
 - **No session?** The keyboard shows "Start session": it opens the app (`speechtotextlocal://session/start`), which
   starts one; go back (◀ in the status bar) and dictate.
 - **Different text box?** If the keyboard is back in another app or text box when the text is ready, it isn't typed
   there: it's kept in History, and for 2 minutes the keyboard offers "Insert: …" (even with History off). Each
-  dictation's result is kept separately, by request ID; once it's typed or dismissed, no keyboard offers it again,
-  even after iOS restarts the keyboard.
+  dictation's result is kept separately, by request ID: the newest one not yet typed or dismissed is offered, and
+  once it is, the one before it (a newer result never strands an older one). Once typed or dismissed, no keyboard
+  offers it again, even after iOS restarts the keyboard, and tapping "Insert" checks the offer again (still there,
+  not too old) before typing it.
 - **Dictating in the app?** While the dictation pad or "Dictate to clipboard" is listening, the keyboard shows
   "Dictating in the app…" and can't stop, cancel or type that dictation.
 
@@ -41,8 +47,13 @@ Everything goes through the App Group `group.com.speechtotextlocal.app`:
 
 - Keyboard → app: one JSON command per request in `Flow/Inbox/` (start, stop, cancel, ping, setLanguage, ack), each
   with a request ID, and a Darwin notification `com.speechtotextlocal.flow.<command>`. A start, ping or setLanguage
-  older than 10 s is dropped; a stop, cancel or ack never expires, and the keyboard sends ✓ / ✕ again every 2 s until
-  the app has acted on it. The app acts on a stop or cancel only for the keyboard's own dictation.
+  older than 10 s is dropped; a stop, cancel or ack never expires. The snapshot lists the keyboard commands the app
+  has read (receipts: the request ID, or a setLanguage command's own ID). The keyboard sends ✓ / ✕ again every 2 s,
+  even before the app has acknowledged the start, until a snapshot proves the app acted on that request (its
+  receipt, its result, or transcribing it after ✓) or the dictation is over; an older snapshot, or one it can't
+  read, proves nothing. The app acts on a stop or cancel only for the keyboard's own dictation. A language switch on
+  the keyboard stays until the app's receipt for it arrives (or 10 s pass); then the key follows the session's
+  language again.
 - App → keyboard: `Flow/snapshot.json`, written atomically (session, phase, request ID and owner, level, time,
   phrases, preview, the keyboard's results by request ID, heartbeat), and Darwin notifications (state, level, partial,
   result, heartbeat). The keyboard also rereads it every 0.5 s while it's shown.
@@ -73,9 +84,10 @@ language. The picker warns when an accurate model wants more memory than the iPh
   is in the background, so their model is loaded with `allowGPU: false`. Whether the GPU may be used is decided at
   each engine call, never carried across one. The moment the app starts leaving the screen, no GPU work is started:
   a decode running on the GPU is abandoned and the dictation's recorded audio is read again on the CPU (with
-  background time from iOS), so nothing is lost, and a model loaded on the GPU is reloaded on the CPU. A dictation in
-  the app stops when you leave the app. The English models always run on the CPU, and in the Simulator Whisper does
-  too.
+  background time from iOS), so nothing is lost, and a model loaded on the GPU is reloaded on the CPU. Opening a
+  stream submits no GPU work; one opened on the GPU is registered as it's returned and, if the app resigned active
+  meanwhile, stopped then and opened again on the CPU. A dictation in the app stops when you leave the app. The
+  English models always run on the CPU, and in the Simulator Whisper does too.
 - **The engine's first start decides.** The app starts the engine with the GPU allowed when it comes on screen (at
   launch, and when the keyboard opens it to start a session). If the first start happens in the background instead
   (the keyboard dictating after iOS relaunched the app), it's CPU-only, which is safe there, and stays CPU-only
@@ -107,10 +119,12 @@ stand-in (`Tests/StubSpeechEngine.swift`).
     turning it off deletes it. The keyboard reads only the start of the newest 20, and the whole text of the one
     you tap, if it's still there.
 - **Shortcuts and the Action button** (App Intents, no Siri entitlement): "Start dictation session" (finishes once
-  the microphone is on, or fails with the reason, such as no microphone permission), "Dictate to clipboard" and "End
-  dictation session" (says how it left things: ended, or the microphone is off and the last dictation is still being
-  written). For the Action button: Settings › Action Button › Shortcut › Speech To Text Local › Start dictation
-  session.
+  the microphone is on, or fails with the reason, such as no microphone permission), "Dictate to clipboard" (refused,
+  with the reason, while another dictation is on) and "End dictation session" (says how it left things, as checked:
+  ended with the microphone off, the microphone off with the last dictation still being written, the microphone kept
+  on by a dictation in the app, or a Start meanwhile that kept the session on; it says the microphone is off only
+  once it has seen it stop). For the Action button: Settings › Action Button › Shortcut › Speech To Text Local ›
+  Start dictation session.
 
 ## Set up on the iPhone
 
@@ -196,4 +210,7 @@ project.yml                 XcodeGen spec (the source of truth)
   one gets "Unable to run App Shortcut", so there the end-to-end test only checks they're listed.
 - The Hindi + English models haven't run on an iPhone's GPU yet (the Simulator has none they can use), and on the CPU
   the accurate one is slow.
+- Undo and ✕ see only what iOS shows a keyboard: the text just around the cursor, and its reports of changes. A tap
+  that moves the cursor is reported (the end-to-end test checks it). If an app moved the cursor without a report, to
+  a place where the text around it is exactly the same, undo couldn't tell.
 - A dictation is at most 10 minutes.
