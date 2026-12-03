@@ -14,28 +14,44 @@ every voice keyboard, the work is split:
   or Shortcuts) turns the microphone on and keeps the app running in the background with an active audio session
   (`UIBackgroundModes: audio`). Audio is kept only between the keyboard's mic and ✓ / ✕; everything else is dropped.
   The session ends after 5, 15 (default) or 60 minutes without a dictation, or when you end it. While it's on, iOS
-  shows its orange microphone dot and the app shows "Mic on".
+  shows its orange microphone dot and the app shows "Mic on". Ending it turns the microphone off as soon as the
+  dictation being spoken has its last words in; that dictation is still written and kept.
+- **Paused.** A call, Siri, or a microphone that stops when the audio route changes pauses the session: what was said
+  so far is still written and kept, and no dictation starts (keyboard, pad or clipboard) until the microphone is back.
+  It comes back on its own when the interruption ends, or with "Try the microphone again"; if it can't, the session
+  ends.
 - **The keyboard is a button and a text inserter.** Mic → listening (level, timer, the words so far) → ✓ types the
   text through `textDocumentProxy`, ✕ throws it away. Also: space, delete (hold to repeat), return, the globe key
-  (when iOS doesn't show its own), EN / HI+EN, undo the last dictation, and History (tap an entry to type it).
+  (when iOS doesn't show its own), EN / HI+EN, undo the last dictation, and History (the newest 20; tap one to type
+  it). Text is typed only into the text box the dictation was started in. Undo and ✕ delete typed words only in
+  that text box, when all of them are right before the cursor and the text around them is as it was; otherwise they
+  leave everything as it is and say so ("The text around the cursor changed…").
 - **No session?** The keyboard shows "Start session": it opens the app (`speechtotextlocal://session/start`), which
   starts one; go back (◀ in the status bar) and dictate.
 - **Different text box?** If the keyboard is back in another app or text box when the text is ready, it isn't typed
-  there: it's kept in History, and for 2 minutes the keyboard offers "Insert: …".
+  there: it's kept in History, and for 2 minutes the keyboard offers "Insert: …" (even with History off). Each
+  dictation's result is kept separately, by request ID; once it's typed or dismissed, no keyboard offers it again,
+  even after iOS restarts the keyboard.
+- **Dictating in the app?** While the dictation pad or "Dictate to clipboard" is listening, the keyboard shows
+  "Dictating in the app…" and can't stop, cancel or type that dictation.
 
 ### Keyboard ↔ app
 
 Everything goes through the App Group `group.com.speechtotextlocal.app`:
 
 - Keyboard → app: one JSON command per request in `Flow/Inbox/` (start, stop, cancel, ping, setLanguage, ack), each
-  with a request ID, and a Darwin notification `com.speechtotextlocal.flow.<command>`.
-- App → keyboard: `Flow/snapshot.json`, written atomically (session, phase, request ID, level, time, phrases,
-  preview, result, heartbeat), and Darwin notifications (state, level, partial, result, heartbeat). The keyboard also
-  rereads it every 0.5 s while it's shown.
+  with a request ID, and a Darwin notification `com.speechtotextlocal.flow.<command>`. A start, ping or setLanguage
+  older than 10 s is dropped; a stop, cancel or ack never expires, and the keyboard sends ✓ / ✕ again every 2 s until
+  the app has acted on it. The app acts on a stop or cancel only for the keyboard's own dictation.
+- App → keyboard: `Flow/snapshot.json`, written atomically (session, phase, request ID and owner, level, time,
+  phrases, preview, the keyboard's results by request ID, heartbeat), and Darwin notifications (state, level, partial,
+  result, heartbeat). The keyboard also rereads it every 0.5 s while it's shown.
 - Clocks (`FlowTiming`): the app renews its heartbeat every 2 s, and one older than 5 s means the app is gone (killed
-  or suspended), so the keyboard offers "Start session". The app has 3 s to start recording; a transcript is awaited
-  for up to 120 s while the heartbeat stays fresh, or up to 30 minutes while the app says it's still transcribing
-  (Hindi + English accurate reads a long dictation slowly on the CPU).
+  or suspended), so the keyboard offers "Start session". During a dictation it waits 10 s longer ("Waiting for the
+  app…", pinging and keeping ✓ / ✕) before it says the app stopped. The app has 3 s to start recording; a transcript
+  is awaited for up to 120 s while the heartbeat stays fresh (then the keyboard sends ✓ once more if the app still
+  says it's listening), or up to 30 minutes while the app says it's still transcribing (Hindi + English accurate
+  reads a long dictation slowly on the CPU).
 
 ## Speech models
 
@@ -54,12 +70,16 @@ language. The picker warns when an accurate model wants more memory than the iPh
 
 - **GPU in the app, CPU in the background.** Only the Hindi + English (Whisper) models can use the GPU (Metal), and
   iOS allows GPU work only in the foreground. Dictations in the app use it. The keyboard's dictations run while the app
-  is in the background, so their model is loaded with `allowGPU: false`, and a model loaded on the GPU is reloaded on
-  the CPU before it's used again in the background (a dictation in the app stops when you leave the app, and its text
-  is finished on the CPU). The English models always run on the CPU, and in the Simulator Whisper does too.
-- **The engine starts in the foreground.** Its first start in a process sets up Metal, even for the CPU, so the app
-  starts it whenever it comes on screen: at launch, and when the keyboard opens it to start a session. If a dictation
-  needs the engine before that, while the app is in the background, it asks you to open the app.
+  is in the background, so their model is loaded with `allowGPU: false`. Whether the GPU may be used is decided at
+  each engine call, never carried across one. The moment the app starts leaving the screen, no GPU work is started:
+  a decode running on the GPU is abandoned and the dictation's recorded audio is read again on the CPU (with
+  background time from iOS), so nothing is lost, and a model loaded on the GPU is reloaded on the CPU. A dictation in
+  the app stops when you leave the app. The English models always run on the CPU, and in the Simulator Whisper does
+  too.
+- **The engine's first start decides.** The app starts the engine with the GPU allowed when it comes on screen (at
+  launch, and when the keyboard opens it to start a session). If the first start happens in the background instead
+  (the keyboard dictating after iOS relaunched the app), it's CPU-only, which is safe there, and stays CPU-only
+  until the app restarts. A failed engine call shows its reason ("The speech engine failed: …").
 - **Hindi + English, accurate** reads the whole dictation once, when you stop; while you speak you see the fast
   model's words. On the CPU it's several times slower than real time (about 20 s for a 5 s sentence in the
   Simulator), so the keyboard keeps waiting while the app says it's still transcribing. The keyboard's default for
@@ -83,10 +103,14 @@ stand-in (`Tests/StubSpeechEngine.swift`).
   - Words I use often (defaults "GitHub Copilot", "vibe coding", "iterate", "pull request", "commit"; up to 40), word
     fixes ("git hub" → "GitHub"), snippets, and your field of work.
   - End session after 5 / 15 / 60 minutes; longest dictation 1–10 minutes (default 10, the Mac's 600 s).
-  - Keep history (on): 30 days, at most 500; turning it off deletes it.
-- **Shortcuts and the Action button** (App Intents, no Siri entitlement): "Start dictation session", "Dictate to
-  clipboard" and "End dictation session". For the Action button: Settings › Action Button › Shortcut › Speech To
-  Text Local › Start dictation session.
+  - Keep history (on): 30 days, at most 500 (older ones leave the file when the app starts or reads History);
+    turning it off deletes it. The keyboard reads only the start of the newest 20, and the whole text of the one
+    you tap, if it's still there.
+- **Shortcuts and the Action button** (App Intents, no Siri entitlement): "Start dictation session" (finishes once
+  the microphone is on, or fails with the reason, such as no microphone permission), "Dictate to clipboard" and "End
+  dictation session" (says how it left things: ended, or the microphone is off and the last dictation is still being
+  written). For the Action button: Settings › Action Button › Shortcut › Speech To Text Local › Start dictation
+  session.
 
 ## Set up on the iPhone
 
@@ -160,8 +184,12 @@ project.yml                 XcodeGen spec (the source of truth)
 
 ## Limits
 
-- Dictation needs a session in the app, because iOS keyboards can't record (Wispr Flow works the same way). iOS
-  can end a background session, for example during a phone call; the keyboard then offers "Start session".
+- Dictation needs a session in the app, because iOS keyboards can't record (Wispr Flow works the same way). A call
+  pauses the session; while it's paused the app has no active audio session, so iOS may suspend it, and the keyboard
+  then says the app stopped and offers "Start session".
+- Once the microphone is off (End session, or a GPU decode moved to the CPU as the app leaves the screen), iOS gives
+  the app in the background about 30 s to finish. A longer decode (Hindi + English accurate on the CPU) carries on
+  the next time the app runs.
 - There's no Control Center button or Live Activity: they need a widget extension, which costs another App ID on a
   free team. Use the Action button or Shortcuts instead.
 - iOS runs App Shortcuts (and so the Action button) only for an app signed with a team. A simulator build without
