@@ -14,8 +14,9 @@ struct SpeechToTextLocalApp: App {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active: flow.sceneBecameActive()
+            case .inactive: flow.sceneWillResignActive()
             case .background: flow.sceneEnteredBackground()
-            default: break
+            @unknown default: break
             }
         }
     }

@@ -55,6 +55,7 @@ final class FlowController: ObservableObject {
     private var observation: DarwinNotifier.Observation?
     private var timer: Timer?
     private var preload: Task<Void, Never>?
+    private var preloading: SpeechModelInfo?
     private var clipboardTask: Task<DictationResult, Never>?
     private(set) var isAppActive = true
 
@@ -62,9 +63,8 @@ final class FlowController: ObservableObject {
 
     init(engine: SpeechEngine = SpeechEngines.make(), settingsStore: SettingsStore = .shared, paths: FlowPaths = .shared) {
         self.engine = engine
-        host = EngineHost(engine: engine) {
-            await MainActor.run { UIApplication.shared.applicationState != .background }
-        }
+        let host = EngineHost(engine: engine)
+        self.host = host
         self.settingsStore = settingsStore
         history = HistoryStore(url: paths.history)
         mailbox = FlowMailbox(paths: paths)
@@ -100,6 +100,13 @@ final class FlowController: ObservableObject {
 
         timer = Timer.scheduledTimer(withTimeInterval: FlowTiming.heartbeatInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
+        }
+
+        // The earliest word that the app is leaving the screen (before SwiftUI's scene phase): GPU work stops now.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification, object: nil, queue: nil
+        ) { [gpu = host.gpu] _ in
+            gpu.revoke()
         }
     }
 
@@ -176,8 +183,9 @@ final class FlowController: ObservableObject {
 
     func sceneBecameActive() {
         isAppActive = true
-        // The engine's first start sets up Metal, which iOS allows only on screen: at launch, and when the keyboard
-        // opens the app to start a session.
+        // The GPU is allowed while the app is active. The engine's one-time setup is done now, with the GPU, if it
+        // hasn't been (by a load while the app was in the background, which sets it up for the CPU only).
+        host.gpu.grant()
         let host = self.host
         Task { await host.warmUp() }
         reloadSettings()
@@ -187,27 +195,37 @@ final class FlowController: ObservableObject {
         send(.tick(now: Date()))
     }
 
+    /// The app is resigning active (leaving the screen, or covered by Control Center or a call): iOS allows no GPU work
+    /// in the background, so what runs on the GPU stops and is done again on the CPU (`EngineHost`).
+    func sceneWillResignActive() {
+        host.gpu.revoke()
+    }
+
     func sceneEnteredBackground() {
         isAppActive = false
-        // iOS allows no GPU work in the background, and a dictation may still be finishing there.
-        recorder?.stopUsingGPU()
+        host.gpu.revoke()
         if let active = machine.active, active.owner == .app, !active.stopping {
             // A dictation in the app ends when the app is left: what was said is kept.
             send(.command(.stop(active.progress.requestID), from: .app, now: Date()))
         }
 
-        if machine.session == nil {
-            if machine.active == nil {
-                audio.stop()
-                preload?.cancel()
-                let host = self.host
-                Task { await host.unload() }
-                loadedModelID = nil
-            }
-        } else if machine.active == nil {
-            // iOS allows no GPU work in the background: the model moves to the CPU now, not at the next dictation.
-            preloadModel()
+        if machine.session == nil && machine.active == nil {
+            audio.stop()
         }
+
+        releaseModelIfIdle()
+    }
+
+    /// With no session and nothing to finish, the app in the background lets go of the model (iOS ends apps holding
+    /// a lot of memory first).
+    private func releaseModelIfIdle() {
+        guard !isAppActive, machine.session == nil, machine.active == nil else { return }
+        preload?.cancel()
+        preload = nil
+        preloading = nil
+        loadedModelID = nil
+        let host = self.host
+        Task { await host.unload() }
     }
 
     // MARK: Dictations in the app (the dictation pad, "Dictate to clipboard")
@@ -389,8 +407,6 @@ final class FlowController: ObservableObject {
         send(.level(level, now: Date()))
     }
 
-    private var allowGPU: Bool { isAppActive && machine.session == nil }
-
     private func prepareSession() async {
         if AudioPipeline.testAudioURL == nil, !(await requestMicPermission()) {
             send(.sessionFailed(message: Self.micOffMessage, now: Date()))
@@ -410,12 +426,13 @@ final class FlowController: ObservableObject {
         preloadModel()
     }
 
-    /// Loads the session language's model before a dictation needs it.
+    /// Loads the session language's model before a dictation needs it, on the CPU (a session's dictations run with
+    /// the app in the background). A newer preload replaces one still running.
     private func preloadModel() {
         guard let model = model(for: machine.language) else { return }
-        let allowGPU = self.allowGPU
         let host = self.host
         preload?.cancel()
+        preloading = model
         modelError = nil
         if loadedModelID != model.id {
             send(.status("Loading \(model.language.title)…"))
@@ -423,13 +440,15 @@ final class FlowController: ObservableObject {
 
         preload = Task { [weak self] in
             do {
-                try await host.ensureLoaded(model, allowGPU: allowGPU)
+                try await host.preload(model, prefersGPU: false)
                 guard let self, !Task.isCancelled else { return }
+                self.preloading = nil
                 self.loadedModelID = model.id
                 self.send(.status(nil))
                 self.send(.modelLoaded(label: model.label, language: model.language))
             } catch {
                 guard let self, !Task.isCancelled else { return }
+                self.preloading = nil
                 self.loadedModelID = nil
                 self.modelError = DictationRecorder.describe(error)
                 self.send(.status("Couldn't load \(model.label): \(DictationRecorder.describe(error))"))
@@ -442,12 +461,7 @@ final class FlowController: ObservableObject {
         Log.flow.info("session ended: \(reason.rawValue, privacy: .public)")
         guard !machine.needsAudio else { return }
         audio.stop()
-        if !isAppActive {
-            preload?.cancel()
-            loadedModelID = nil
-            let host = self.host
-            Task { await host.unload() }
-        }
+        releaseModelIfIdle()
     }
 
     private func beginRecording(_ requestID: UUID, _ language: SpeechLanguage) {
@@ -462,6 +476,14 @@ final class FlowController: ObservableObject {
             return
         }
 
+        if let preloading, preloading.id != model.id {
+            // The language changed as the session was loading the other one: this dictation's model comes first.
+            preload?.cancel()
+            preload = nil
+            self.preloading = nil
+            send(.status(nil))
+        }
+
         do {
             try audio.start()
         } catch {
@@ -470,9 +492,11 @@ final class FlowController: ObservableObject {
         }
 
         audio.rewind()
+        // The GPU only for a dictation in the app with no session, and only while the app is active (`EngineHost`).
+        let prefersGPU = machine.active?.owner == .app && machine.session == nil
         let config = DictationRecorder.Config(
             requestID: requestID, model: model, vocabulary: settings.vocabulary, typeAsISpeak: settings.typeAsISpeak,
-            livePreview: settings.livePreview, allowGPU: allowGPU, maxSeconds: settings.maxDictation)
+            livePreview: settings.livePreview, prefersGPU: prefersGPU, maxSeconds: settings.maxDictation)
         let recorder = DictationRecorder(config: config, host: host) { [weak self] phrases, partial in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -484,7 +508,7 @@ final class FlowController: ObservableObject {
         self.recorder = recorder
         audio.tap.attach(recorder.buffer)
         Task { await recorder.start() }
-        Log.flow.info("dictating with \(model.id, privacy: .public) (gpu \(config.allowGPU))")
+        Log.flow.info("dictating with \(model.id, privacy: .public) (gpu preferred \(prefersGPU))")
     }
 
     private func fail(_ requestID: UUID, _ message: String) {
@@ -502,7 +526,11 @@ final class FlowController: ObservableObject {
         }
 
         let progress = machine.active?.progress
+        // The audio is read with the app perhaps in the background and, once the session or the app's dictation
+        // needs no microphone, without the audio session keeping it running: iOS gives it some time to finish.
+        let background = BackgroundWork("Finish dictation")
         Task { [weak self] in
+            defer { background.end() }
             // The last words are still on their way from the microphone.
             try? await Task.sleep(nanoseconds: 150_000_000)
             self?.audio.tap.detach(recorder.buffer)
@@ -520,6 +548,8 @@ final class FlowController: ObservableObject {
             if !self.machine.needsAudio {
                 self.audio.stop()
             }
+
+            self.releaseModelIfIdle()
         }
     }
 
@@ -606,6 +636,25 @@ final class FlowController: ObservableObject {
                 }
             }
         }
+    }
+}
+
+/// Time iOS gives the app to finish something after it leaves the screen (`beginBackgroundTask`); ended when the work
+/// is done, or when the time is up (the app is then suspended, and the work goes on when it runs again).
+@MainActor
+final class BackgroundWork {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init(_ name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            MainActor.assumeIsolated { self?.end() }
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }
 

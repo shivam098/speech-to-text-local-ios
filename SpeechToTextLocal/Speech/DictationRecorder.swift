@@ -1,6 +1,5 @@
 import DictationKit
 import Foundation
-import os
 import ThumbFreeCore
 
 /// How a dictation ended, as the recorder saw it.
@@ -28,7 +27,8 @@ actor DictationRecorder {
         let vocabulary: [String]
         let typeAsISpeak: Bool
         let livePreview: Bool
-        let allowGPU: Bool
+        /// A dictation in the app with no session: it may use the GPU while the app is active.
+        let prefersGPU: Bool
         let maxSeconds: Double
     }
 
@@ -37,25 +37,33 @@ actor DictationRecorder {
     /// Audio is given to a streaming model this far behind: a pause found later still falls after what it heard.
     static let streamLagSamples = sampleRate / 5
 
+    /// An engine stream and, if it runs on the GPU, its tracking: iOS allows no GPU work in the background, so it's
+    /// stopped as the app resigns active, and heard again on the CPU.
+    private struct LiveStream {
+        let engine: SpeechStreaming
+        let token: UUID?
+        let stopped: StopFlag
+    }
+
     nonisolated let config: Config
     nonisolated let buffer: SampleBuffer
-    /// `config.allowGPU` until the app leaves the screen, where iOS allows no GPU work.
-    private nonisolated let gpu: OSAllocatedUnfairLock<Bool>
     private let host: EngineHost
     private let report: @Sendable (_ phrases: [String], _ partial: String) -> Void
+    /// `GPUAccess.revocationCount` when the dictation began: once the app has resigned active, the rest of the
+    /// dictation stays on the CPU (no model reloads back and forth).
+    private nonisolated let gpuEpoch: Int
     private var loop: Task<Void, Never>?
     private var finalWork: Task<[String], Error>?
     private var stopping = false
+    private var finishing = false
     private var cancelled = false
     private var failure: Error?
     private var preview: DictationPreview?
-    private var stream: SpeechStreaming?
+    private var stream: LiveStream?
     private var streamFed = 0
     private var phraseStart = 0
     private var streamedPhrases: [String] = []
     private var streamPartial = ""
-    /// The accurate model's preview stream was on the GPU when the app left the screen: start it again on the CPU.
-    private var restartPreview = false
 
     init(
         config: Config,
@@ -65,29 +73,18 @@ actor DictationRecorder {
         self.config = config
         self.host = host
         self.report = report
+        gpuEpoch = host.gpu.revocationCount
         // A little past the limit: the session stops the dictation on its next tick.
         buffer = SampleBuffer(maxSeconds: config.maxSeconds + 5)
-        gpu = OSAllocatedUnfairLock(initialState: config.allowGPU)
     }
 
-    /// The app has left the screen: the rest of the dictation, its final transcription too, runs on the CPU.
-    nonisolated func stopUsingGPU() {
-        let wasAllowed = gpu.withLock { allowed -> Bool in
-            defer { allowed = false }
-            return allowed
-        }
-
-        if wasAllowed {
-            Task { await self.leaveGPU() }
-        }
+    /// Asked at each engine call (the host decides with the app's state at that moment).
+    private nonisolated var prefersGPU: Bool {
+        config.prefersGPU && host.gpu.revocationCount == gpuEpoch
     }
 
-    private nonisolated var allowGPU: Bool { gpu.withLock { $0 } }
-
-    /// Read at each call to the engine: a dictation still going when the app leaves the screen moves to the CPU.
-    private nonisolated var options: EngineOptions {
-        EngineOptions(vocabulary: config.vocabulary, allowGPU: allowGPU, maxSeconds: config.maxSeconds + 30)
-    }
+    /// The engine's own limit, past the session's (which stops the dictation first).
+    private nonisolated var engineMaxSeconds: Double { config.maxSeconds + 30 }
 
     /// The engine's stream: a streaming model's words, or the fast model's preview for one that reads once at the end.
     private var usesStream: Bool {
@@ -110,10 +107,13 @@ actor DictationRecorder {
         loop = Task { await self.run() }
     }
 
-    /// Stops recording (the caller has stopped feeding the buffer) and transcribes what's left.
+    /// Stops recording (the caller has stopped feeding the buffer) and transcribes what's left. Everything the
+    /// dictation holds is let go once it's done.
     func finish() async -> RecorderOutcome {
         stopping = true
+        finishing = true
         await loop?.value
+        defer { cleanUp() }
         if cancelled {
             return .cancelled
         }
@@ -127,46 +127,57 @@ actor DictationRecorder {
         finalWork = work
         do {
             let phrases = try await work.value.filter { !$0.isEmpty }
+            if cancelled {
+                return .cancelled
+            }
+
             return phrases.isEmpty ? .empty : .text(phrases)
         } catch {
             return cancelled ? .cancelled : .failed(Self.describe(error))
         }
     }
 
+    /// Stops the dictation where it is; nothing is transcribed after. Lets go of what it holds (at the end of
+    /// `finish()` if that's running).
     func cancel() {
         cancelled = true
+        loop?.cancel()
         finalWork?.cancel()
-        stream?.cancel()
-        stream = nil
+        // A stream's last read stops too (it doesn't follow its task).
+        closeStream()
+        if !finishing {
+            cleanUp()
+        }
     }
 
-    /// A stream keeps the model it was made with. The accurate model's preview may be on the GPU, which iOS stops in
-    /// the background, so it starts again on the CPU, from the start of the recording. (The streaming model is English,
-    /// always on the CPU.)
-    private func leaveGPU() {
-        guard config.model.readsOnceAtTheEnd, let stream, !stopping, !cancelled else { return }
-        stream.cancel()
-        self.stream = nil
-        streamFed = 0
-        restartPreview = true
+    /// Lets go of the stream (and its model), the preview, the tasks and the audio.
+    private func cleanUp() {
+        closeStream()
+        preview = nil
+        finalWork = nil
+        loop = nil
+        buffer.release()
     }
 
     private func run() async {
         do {
-            try await host.ensureLoaded(config.model, allowGPU: allowGPU)
-            guard !stopping, !cancelled else { return }
             if usesStream {
-                stream = try await host.engine.makeStream(options: options)
-            } else if usesPreview {
-                preview = makePreview()
+                try await openStream()
             } else {
-                return
+                try await host.preload(config.model, prefersGPU: prefersGPU)
+                if usesPreview, !stopping, !cancelled {
+                    preview = makePreview()
+                }
             }
         } catch {
-            failure = error
+            if !cancelled {
+                failure = error
+            }
+
             return
         }
 
+        guard usesStream || usesPreview else { return }
         while !stopping && !cancelled {
             do {
                 if usesStream {
@@ -175,6 +186,7 @@ actor DictationRecorder {
                     try await previewStep()
                 }
             } catch {
+                guard !cancelled else { return }
                 Log.speech.error("preview failed: \(Self.describe(error), privacy: .public)")
                 if usesStream {
                     failure = error
@@ -196,31 +208,44 @@ actor DictationRecorder {
     }
 
     private nonisolated func prepare(_ raw: String?, samples: Int) -> String {
+        Self.prepare(raw, samples: samples, config: config)
+    }
+
+    private static func prepare(_ raw: String?, samples: Int, config: Config) -> String {
         DictationText.prepare(
             raw, samples: samples, vocabulary: config.vocabulary, streaming: config.model.streamsWordByWord,
             vocabularyPrompted: config.model.language == .hindiEnglish)
     }
 
+    /// One piece of audio, read by the host with this dictation's model.
+    private nonisolated func read(_ audio: [Float]) async throws -> String {
+        try await host.transcribe(
+            audio, model: config.model, prefersGPU: prefersGPU, vocabulary: config.vocabulary,
+            maxSeconds: engineMaxSeconds)
+    }
+
     // MARK: Models that aren't streaming
 
+    /// The preview's reads go to the host, not through the recorder, so the two don't hold each other.
     private func makePreview() -> DictationPreview {
-        let engine = host.engine
         let config = self.config
-        let phrase: ([Float]) async throws -> String = { [self] audio in
-            prepare(try await engine.transcribe(audio, options: options), samples: audio.count)
+        let read: @Sendable ([Float]) async throws -> String = { [weak self] audio in
+            guard let self else { throw SpeechEngineError.cancelled }
+            return Self.prepare(try await self.read(audio), samples: audio.count, config: config)
         }
 
         return DictationPreview(
-            transcribe: { audio in config.livePreview ? try await phrase(audio) : "" },
+            transcribe: { audio in config.livePreview ? try await read(audio) : "" },
             detect: { audio in EnergyVAD(sampleRate: Self.sampleRate).detect(audio) },
             sampleRate: Self.sampleRate,
             phrasePauseMs: config.typeAsISpeak ? Self.phrasePauseMs : nil,
-            commit: phrase)
+            commit: read)
     }
 
     private func previewStep() async throws {
         guard let preview else { return }
         _ = try await preview.update(buffer.samples(from: preview.committedSamples))
+        guard !cancelled else { return }
         if config.typeAsISpeak {
             report(preview.phrases, preview.tentative)
         } else {
@@ -229,7 +254,46 @@ actor DictationRecorder {
         }
     }
 
-    // MARK: Streaming models
+    // MARK: Streams
+
+    /// A new stream for the phrase being spoken (from `phraseStart`), from the host, with this dictation's model. On
+    /// the GPU, it's stopped if the app resigns active.
+    private func openStream() async throws {
+        streamFed = phraseStart
+        let (made, usesGPU) = try await host.makeStream(
+            model: config.model, prefersGPU: prefersGPU, vocabulary: config.vocabulary, maxSeconds: engineMaxSeconds)
+        guard !cancelled else {
+            made.cancel()
+            throw SpeechEngineError.cancelled
+        }
+
+        let stopped = StopFlag()
+        let token = usesGPU
+            ? host.gpu.track {
+                stopped.raise()
+                made.cancel()
+            }
+            : nil
+        stream = LiveStream(engine: made, token: token, stopped: stopped)
+    }
+
+    private func closeStream() {
+        guard let stream else { return }
+        self.stream = nil
+        host.gpu.untrack(stream.token)
+        stream.engine.cancel()
+    }
+
+    /// The stream, opened again on the CPU (from `phraseStart`) if iOS's rule stopped it on the GPU.
+    private func liveStream() async throws -> SpeechStreaming? {
+        if let current = stream, current.stopped.isSet {
+            closeStream()
+            Log.speech.info("a stream on the GPU was stopped as the app resigned active: starting it again on the CPU")
+            try await openStream()
+        }
+
+        return stream?.engine
+    }
 
     private func streamStep() async throws {
         if config.model.readsOnceAtTheEnd {
@@ -237,7 +301,7 @@ actor DictationRecorder {
             return
         }
 
-        guard let current = stream else { return }
+        guard let current = try await liveStream(), !stopping, !cancelled else { return }
         let total = buffer.count
 
         if config.typeAsISpeak {
@@ -246,15 +310,17 @@ actor DictationRecorder {
             let pause = Self.sampleRate * Self.phrasePauseMs / 1000
             if let end = DictationPreview.findPhraseEnd(speech, audio.count, Self.sampleRate, pause) {
                 // A pause ends the phrase: it's heard to its end, kept, and the next phrase gets a new stream.
-                feed(current, upTo: phraseStart + end)
-                let text = prepare(try await current.finish(), samples: 0)
+                let text = try await finishPhrase(upTo: phraseStart + end)
                 if !text.isEmpty {
                     streamedPhrases.append(text)
                 }
 
-                phraseStart = streamFed
+                phraseStart += end
                 streamPartial = ""
-                stream = cancelled ? nil : try await host.engine.makeStream(options: options)
+                if !cancelled {
+                    try await openStream()
+                }
+
                 reportStream()
                 return
             }
@@ -265,26 +331,44 @@ actor DictationRecorder {
         reportStream()
     }
 
+    /// The phrase's stream given the audio to `end` and finished. A stream that iOS's rule stopped on the GPU hears
+    /// the phrase again on the CPU.
+    private func finishPhrase(upTo end: Int) async throws -> String {
+        while true {
+            if stream == nil {
+                try await openStream()
+            }
+
+            guard let current = try await liveStream() else { return "" }
+            feed(current, upTo: end)
+            let stopped = stream?.stopped
+            do {
+                let text = try await current.finish()
+                closeStream()
+                return prepare(text, samples: 0)
+            } catch {
+                guard stopped?.isSet == true, !cancelled, !Task.isCancelled else {
+                    closeStream()
+                    throw error
+                }
+            }
+        }
+    }
+
     /// The accurate Hindi + English model: the engine's stream shows the fast model's reading; nothing is typed until
     /// the whole dictation is read at the end.
     private func previewOnlyStep() async {
-        if stream == nil, restartPreview {
-            restartPreview = false
-            do {
-                let fresh = try await host.engine.makeStream(options: options)
-                guard !stopping, !cancelled else {
-                    fresh.cancel()
-                    return
-                }
-
-                stream = fresh
-            } catch {
-                // Only the preview stops: the read at the end doesn't need it.
-                Log.speech.error("the preview didn't start again on the CPU: \(Self.describe(error), privacy: .public)")
-            }
+        let current: SpeechStreaming?
+        do {
+            current = try await liveStream()
+        } catch {
+            // Only the preview stops: the read at the end doesn't need it.
+            Log.speech.error("the preview didn't start again on the CPU: \(Self.describe(error), privacy: .public)")
+            closeStream()
+            return
         }
 
-        guard let current = stream else { return }
+        guard let current, !stopping, !cancelled else { return }
         let total = buffer.count
         feed(current, upTo: total)
         report([], prepare(current.partialText, samples: total))
@@ -311,52 +395,35 @@ actor DictationRecorder {
     // MARK: The end
 
     private func finalPhrases() async throws -> [String] {
-        let audio = buffer.all
-        if let current = stream {
-            stream = nil
-            if config.model.readsOnceAtTheEnd {
-                // The preview is done; it lets go of its model before the accurate read.
-                current.cancel()
-            } else {
-                feed(current, upTo: audio.count)
-                return streamedPhrases + [prepare(try await current.finish(), samples: 0)]
-            }
+        let total = buffer.count
+        if config.model.streamsWordByWord && usesStream {
+            // The phrase being spoken is heard to the end by its stream.
+            let last = try await finishPhrase(upTo: total)
+            return streamedPhrases + [last]
         }
 
-        try await host.ensureLoaded(config.model, allowGPU: allowGPU)
+        // The accurate model's preview is done; it lets go of its model before the read.
+        closeStream()
         var result: [String] = []
         var from = 0
         if config.typeAsISpeak, let preview {
             result += preview.phrases
-            from = min(preview.committedSamples, audio.count)
+            from = min(preview.committedSamples, total)
         }
 
         preview = nil
-        let tail = Array(audio[from...])
+        let tail = buffer.samples(from: from, to: total)
         let speech = EnergyVAD(sampleRate: Self.sampleRate).detect(tail)
         for piece in SpeechSegments.chunk(tail, speech, sampleRate: Self.sampleRate, maxMs: maxPieceMs, padMs: 200) {
             if cancelled || Task.isCancelled {
                 throw SpeechEngineError.cancelled
             }
 
+            // On the GPU when allowed; a read the app's leaving stops is read again on the CPU (`EngineHost`).
             result.append(prepare(try await read(piece), samples: piece.count))
         }
 
         return result
-    }
-
-    /// One piece at final quality. A read on the GPU that fails because the app left the screen meanwhile (iOS stops
-    /// GPU work in the background) is read again on the CPU.
-    private func read(_ piece: [Float]) async throws -> String {
-        let options = self.options
-        do {
-            return try await host.engine.transcribe(piece, options: options)
-        } catch {
-            guard options.allowGPU, !allowGPU, !cancelled, !Task.isCancelled else { throw error }
-            Log.speech.info("the app left the screen during a read on the GPU: reading it again on the CPU")
-            try await host.ensureLoaded(config.model, allowGPU: false)
-            return try await host.engine.transcribe(piece, options: self.options)
-        }
     }
 
     static func describe(_ error: Error) -> String {

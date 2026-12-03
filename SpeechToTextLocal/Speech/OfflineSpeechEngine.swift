@@ -24,6 +24,10 @@ final class OfflineSpeechEngine: SpeechEngine, @unchecked Sendable {
         }
     }
 
+    func loadedModelUsesGPU() async -> Bool {
+        await engine.loadedModelUsesGPU
+    }
+
     func unload() async {
         await engine.unload()
     }
@@ -44,9 +48,13 @@ final class OfflineSpeechEngine: SpeechEngine, @unchecked Sendable {
         }
     }
 
-    func warmUp() async {
-        await DictationEngine.warmUp()
+    func warmUp(allowGPU: Bool) async {
+        await DictationEngine.warmUp(allowGPU: allowGPU)
     }
+
+    var isWarmedUp: Bool { DictationEngine.isWarmedUp }
+
+    var isGPUAvailable: Bool { DictationEngine.isGPUAvailable }
 
     var notices: String { OfflineSpeechNotices.text }
 
@@ -74,7 +82,9 @@ final class OfflineSpeechEngine: SpeechEngine, @unchecked Sendable {
         return result
     }
 
-    private static func mapped(_ error: Error) -> Error {
+    /// The engine's errors in the app's words (`SpeechEngineError`): a failure of the engine itself (an audio converter
+    /// that failed, a model that was closed) is shown with the engine's message.
+    fileprivate static func mapped(_ error: Error) -> Error {
         guard let error = error as? DictationError else { return error }
         switch error {
         case .modelMissing(let name): return SpeechEngineError.modelMissing(name)
@@ -98,7 +108,13 @@ private final class StreamAdapter: SpeechStreaming, @unchecked Sendable {
 
     var partialText: String { stream.partialText }
 
-    func finish() async throws -> String { try await stream.finish() }
+    func finish() async throws -> String {
+        do {
+            return try await stream.finish()
+        } catch {
+            throw OfflineSpeechEngine.mapped(error)
+        }
+    }
 
     func cancel() {
         stream.cancel()

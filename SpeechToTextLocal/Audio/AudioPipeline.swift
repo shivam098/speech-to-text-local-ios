@@ -8,6 +8,7 @@ final class SampleBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
     private let maxSamples: Int
+    private var released = false
 
     /// Audio past `maxSeconds` is dropped (the session finishes a dictation at its length limit anyway).
     init(maxSeconds: Double) {
@@ -17,6 +18,7 @@ final class SampleBuffer: @unchecked Sendable {
 
     func append(_ chunk: [Float]) {
         lock.withLock {
+            guard !released else { return }
             let room = maxSamples - samples.count
             if room > 0 {
                 samples += room >= chunk.count ? chunk : Array(chunk.prefix(room))
@@ -35,6 +37,14 @@ final class SampleBuffer: @unchecked Sendable {
     }
 
     var all: [Float] { lock.withLock { samples } }
+
+    /// The dictation is over: its audio is freed, and nothing more is kept.
+    func release() {
+        lock.withLock {
+            released = true
+            samples = []
+        }
+    }
 }
 
 /// Where the audio thread's samples go: the dictation being recorded, if any. Also measures the level.

@@ -69,15 +69,16 @@ final class DictationRecorderTests: XCTestCase {
         tier: SpeechTier = .fast,
         typeAsISpeak: Bool = true,
         livePreview: Bool = true,
-        allowGPU: Bool = false,
+        prefersGPU: Bool = false,
         engine: SpeechEngine = StubSpeechEngine(),
+        gpu: GPUAccess = GPUAccess(),
         reports: Reports = Reports()
     ) -> DictationRecorder {
         let model = SpeechModelInfo.placeholderCatalog.first { $0.language == language && $0.tier == tier }!
         let config = DictationRecorder.Config(
             requestID: UUID(), model: model, vocabulary: FlowSettings.defaultVocabulary, typeAsISpeak: typeAsISpeak,
-            livePreview: livePreview, allowGPU: allowGPU, maxSeconds: 60)
-        return DictationRecorder(config: config, host: EngineHost(engine: engine)) { phrases, partial in
+            livePreview: livePreview, prefersGPU: prefersGPU, maxSeconds: 60)
+        return DictationRecorder(config: config, host: EngineHost(engine: engine, gpu: gpu)) { phrases, partial in
             reports.add(phrases, partial)
         }
     }
@@ -168,23 +169,95 @@ final class DictationRecorderTests: XCTestCase {
         XCTAssertEqual(engine.calls.map(\.call).suffix(2), ["cancel stream", "transcribe"])
     }
 
-    /// A read on the GPU that iOS stops because the app left the screen is read again on the CPU.
-    func testAReadTheGPULostIsReadAgainOnTheCPU() async throws {
+    /// A read on the GPU is stopped as the app resigns active (iOS allows no GPU work in the background) and read again
+    /// on the CPU: the dictation isn't lost.
+    func testAReadOnTheGPUIsStoppedAsTheAppResignsActiveAndReadAgainOnTheCPU() async throws {
         let engine = WatchingEngine()
-        engine.transcribeDelay = 500_000_000
-        let recorder = recorder(.hindiEnglish, livePreview: false, allowGPU: true, engine: engine)
+        engine.gpuAvailable = true
+        engine.transcribeDelay = 2_000_000_000
+        let gpu = GPUAccess()
+        gpu.grant()
+        let recorder = recorder(.hindiEnglish, livePreview: false, prefersGPU: true, engine: engine, gpu: gpu)
         await recorder.start()
         try await speak(Tone.audio([0.3, 1.2, 0.3]), into: recorder)
         let finishing = Task { await recorder.finish() }
         try await wait("the read on the GPU") { engine.calls.contains { $0.call == "transcribe" && $0.allowGPU } }
 
-        engine.gpuRevoked = true
-        recorder.stopUsingGPU()
+        let resigned = Date()
+        gpu.revoke()
+        try await wait("the read on the GPU to stop", timeout: 1) { engine.cancelledReads == 1 }
+        XCTAssertLessThan(Date().timeIntervalSince(resigned), 1, "the read on the GPU went on")
         let outcome = await finishing.value
         XCTAssertEqual(outcome, .text(["yeh stub engine"]))
         XCTAssertEqual(
             engine.calls.map { "\($0.call) \($0.allowGPU)" },
-            ["warmUp false", "load true", "transcribe true", "load false", "transcribe false"])
+            ["warmUp true", "load true", "transcribe true", "load false", "transcribe false"])
+    }
+
+    /// The accurate model's preview stream on the GPU is stopped as the app resigns active and opened again on the CPU,
+    /// and the rest of the dictation stays on the CPU.
+    func testAPreviewStreamOnTheGPUStartsAgainOnTheCPU() async throws {
+        let engine = WatchingEngine()
+        engine.gpuAvailable = true
+        let gpu = GPUAccess()
+        gpu.grant()
+        let reports = Reports()
+        let recorder = recorder(
+            .hindiEnglish, tier: .accurate, prefersGPU: true, engine: engine, gpu: gpu, reports: reports)
+        await recorder.start()
+        try await speak(Tone.audio([0.3, 1.2]), into: recorder)
+        try await wait("the preview on the GPU") { engine.calls.contains { $0.call == "stream" && $0.allowGPU } }
+
+        gpu.revoke()
+        try await speak(Tone.audio([1.2, 0.8, 0.3]), into: recorder)
+        let outcome = await recorder.finish()
+        XCTAssertEqual(outcome, .text(["yeh stub engine hai offline"]))
+        let calls = engine.calls.map { "\($0.call) \($0.allowGPU)" }
+        let revokedAt = try XCTUnwrap(calls.firstIndex(of: "cancel stream true"), "\(calls)")
+        XCTAssertEqual(Array(calls[..<revokedAt]), ["warmUp true", "load true", "stream true"])
+        XCTAssertEqual(Array(calls[(revokedAt + 1)...]).filter { $0.hasSuffix("true") && $0 != "cancel stream true" }, [])
+        XCTAssertEqual(calls.suffix(4), ["load false", "stream false", "cancel stream false", "transcribe false"])
+        // The preview went on after the move.
+        XCTAssertTrue(reports.list.last?.partial.hasPrefix("yeh stub engine") == true, "\(reports.list)")
+    }
+
+    /// The engine failing as it finishes (its audio converter failed) ends the dictation with the engine's message.
+    func testAnEngineFailureIsShownWithItsMessage() async throws {
+        let engine = WatchingEngine()
+        engine.streamError = SpeechEngineError.failed("Can't convert audio at 44100 Hz.")
+        let recorder = recorder(tier: .live, engine: engine)
+        await recorder.start()
+        try await speak(Tone.audio([0.3, 1.2, 0.3]), into: recorder)
+        let outcome = await recorder.finish()
+        XCTAssertEqual(outcome, .failed("The speech engine failed: Can't convert audio at 44100 Hz. Try again."))
+    }
+
+    /// ✕ and failures let go of the dictation and its audio (no reference cycle through the preview).
+    func testACancelledOrFailedDictationLetsGoOfItsAudio() async throws {
+        let failing = WatchingEngine()
+        failing.loadError = SpeechEngineError.modelMissing("English")
+        for (engine, cancel) in [(StubSpeechEngine() as SpeechEngine, true), (failing, false)] {
+            weak var gone: DictationRecorder?
+            var buffer: SampleBuffer?
+            do {
+                let recorder = recorder(engine: engine)
+                gone = recorder
+                buffer = recorder.buffer
+                await recorder.start()
+                try await speak(Tone.audio([0.3, 1.2, 0.8, 0.5]), into: recorder)
+                if cancel {
+                    await recorder.cancel()
+                } else {
+                    let outcome = await recorder.finish()
+                    XCTAssertEqual(outcome, .failed("The English model isn't in this build."))
+                }
+            }
+
+            try await wait("the recorder to go (cancelled \(cancel))") { gone == nil }
+            XCTAssertEqual(buffer?.count, 0)
+            buffer?.append([0.1])
+            XCTAssertEqual(buffer?.count, 0, "audio kept after the dictation")
+        }
     }
 
     /// ✕ stops a slow read at the end at once.
@@ -205,38 +278,85 @@ final class DictationRecorderTests: XCTestCase {
     }
 }
 
-/// The engine's first start sets up Metal, which iOS allows only in the foreground.
+/// The engine as the dictations use it: set up once (for the CPU only unless the app is active), one call at a time,
+/// each with the model it asked for.
 final class EngineHostTests: XCTestCase {
-    private let model = SpeechModelInfo.placeholderCatalog[0]
+    private let english = SpeechModelInfo.placeholderCatalog.first { $0.language == .english && $0.tier == .fast }!
+    private let hindi = SpeechModelInfo.placeholderCatalog.first { $0.language == .hindiEnglish && $0.tier == .fast }!
+    private let speech = Tone.audio([0.2, 1.2, 0.2])
 
-    func testTheEngineStartsOnlyWithTheAppOnScreen() async throws {
+    private func calls(_ engine: WatchingEngine) -> [String] {
+        engine.calls.map { "\($0.call) \($0.allowGPU)" }
+    }
+
+    /// The keyboard works without the app having been opened: a first load in the background sets the engine up for
+    /// the CPU only, and the process stays there.
+    func testAFirstLoadInTheBackgroundSetsTheEngineUpForTheCPUOnly() async throws {
         let engine = WatchingEngine()
-        let inBackground = EngineHost(engine: engine, mayStart: { false })
-        do {
-            try await inBackground.ensureLoaded(model, allowGPU: false)
-            XCTFail("loaded in the background")
-        } catch {
-            XCTAssertEqual(error as? SpeechEngineError, .needsForeground)
-        }
+        engine.gpuAvailable = true
+        let host = EngineHost(engine: engine)
+        try await host.preload(hindi, prefersGPU: true)
+        XCTAssertEqual(calls(engine), ["warmUp false", "load false"])
 
-        XCTAssertEqual(engine.calls.map(\.call), [])
-
-        // Warmed up on screen: then a model loads in the background too.
-        await inBackground.warmUp()
-        try await inBackground.ensureLoaded(model, allowGPU: false)
-        XCTAssertEqual(engine.calls.map(\.call), ["warmUp", "load"])
+        // Opened later: the setup isn't done again, and the GPU isn't used.
+        host.gpu.grant()
+        await host.warmUp()
+        let text = try await host.transcribe(speech, model: hindi, prefersGPU: true, vocabulary: [], maxSeconds: 60)
+        XCTAssertEqual(text, "yeh stub engine")
+        XCTAssertEqual(calls(engine), ["warmUp false", "load false", "transcribe false"])
     }
 
     func testItWarmsUpOnceHoweverManyAsk() async throws {
         let engine = WatchingEngine()
         let host = EngineHost(engine: engine)
-        async let first: Void = host.ensureLoaded(model, allowGPU: false)
+        host.gpu.grant()
+        async let first: Void = host.preload(english, prefersGPU: false)
         async let second: Void = host.warmUp()
-        async let third: Void = host.ensureLoaded(model, allowGPU: false)
+        async let third: Void = host.preload(english, prefersGPU: false)
         _ = try await (first, second, third)
-        let isWarm = await host.isWarm
-        XCTAssertTrue(isWarm)
-        XCTAssertEqual(engine.calls.map(\.call), ["warmUp", "load"])
+        XCTAssertTrue(engine.isWarmedUp)
+        XCTAssertEqual(calls(engine), ["warmUp true", "load false"])
+    }
+
+    /// A dictation started while another language's model is loading gets the model it asked for.
+    func testEachCallGetsTheModelItAskedFor() async throws {
+        let engine = WatchingEngine()
+        let host = EngineHost(engine: engine)
+        let preload = Task { try await host.preload(english, prefersGPU: false) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let text = try await host.transcribe(speech, model: hindi, prefersGPU: false, vocabulary: [], maxSeconds: 60)
+        try await preload.value
+        XCTAssertEqual(text, "yeh stub engine")
+        XCTAssertEqual(engine.loads, [english.id, hindi.id])
+    }
+
+    /// A preload replaced by a newer one leaves the line without loading anything.
+    func testACallCancelledWhileItWaitsLeavesTheLine() async throws {
+        let engine = WatchingEngine()
+        engine.transcribeDelay = 1_000_000_000
+        let host = EngineHost(engine: engine)
+        let reading = Task {
+            try await host.transcribe(self.speech, model: self.english, prefersGPU: false, vocabulary: [], maxSeconds: 60)
+        }
+
+        while !engine.calls.contains(where: { $0.call == "transcribe" }) {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let waiting = Task { try await host.preload(self.hindi, prefersGPU: false) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        waiting.cancel()
+        do {
+            try await waiting.value
+            XCTFail("the cancelled preload ran")
+        } catch {
+            XCTAssertEqual(error as? SpeechEngineError, .cancelled)
+        }
+
+        XCTAssertEqual(calls(engine), ["warmUp false", "load false", "transcribe false"], "it waited for the read")
+        let text = try await reading.value
+        XCTAssertEqual(text, "testing the flow")
+        XCTAssertEqual(engine.loads, [english.id])
     }
 }
 
@@ -365,8 +485,11 @@ final class FlowControllerTests: XCTestCase {
         try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
         UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
         let engine = WatchingEngine()
+        engine.gpuAvailable = true
         let flow = makeFlow(engine: engine)
         let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        // Even with the app on screen, a session's dictations stay on the CPU: they're mostly in the background.
+        flow.sceneBecameActive()
 
         flow.startSession()
         try await wait("the session") { mailbox.readSnapshot()?.phase == .ready }
@@ -394,7 +517,7 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(flow.lastDelivery?.delivery, .inserted)
         // The app is in the background during a session, where iOS allows no GPU work.
         XCTAssertTrue(engine.calls.contains { $0.call == "transcribe" })
-        XCTAssertFalse(engine.calls.contains { $0.allowGPU }, "\(engine.calls)")
+        XCTAssertFalse(engine.calls.contains { $0.call != "warmUp" && $0.allowGPU }, "\(engine.calls)")
 
         flow.endSession()
         XCTAssertEqual(mailbox.readSnapshot()?.phase, .off)
@@ -408,13 +531,17 @@ final class FlowControllerTests: XCTestCase {
         try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6, 1.2, 0.6]), to: audio)
         UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
         let engine = WatchingEngine()
+        engine.gpuAvailable = true
         let flow = makeFlow(engine: engine)
+        flow.updateSettings { $0.language = .hindiEnglish }
+        flow.sceneBecameActive()
 
         let dictation = Task { await flow.dictateInApp(source: HistoryStore.sourcePad, autoStop: false) }
         try await wait("the model") { engine.calls.contains { $0.call == "load" } }
         XCTAssertEqual(engine.calls.first { $0.call == "load" }?.allowGPU, true)
         try await Task.sleep(nanoseconds: 2_500_000_000)
 
+        flow.sceneWillResignActive()
         flow.sceneEnteredBackground()
         let result = await dictation.value
         XCTAssertEqual(result.outcome, .text)
@@ -426,19 +553,30 @@ final class FlowControllerTests: XCTestCase {
     }
 }
 
-/// The stub, noting each call and whether it was allowed the GPU. Reads can be slowed down, and a read on the GPU
-/// fails once iOS has stopped GPU work (`gpuRevoked`), as an app's does when it leaves the screen.
+/// The stub, noting each call and whether it was allowed the GPU, as the engine on an iPhone would run it: set up
+/// once (with the GPU only if asked, and only where there is one: `gpuAvailable`), a model loaded with the GPU allowed
+/// runs on it. Reads can be slowed down; a cancelled read stops at once.
 private final class WatchingEngine: SpeechEngine, @unchecked Sendable {
     private let stub = StubSpeechEngine()
     private let lock = NSLock()
     private var log: [(call: String, allowGPU: Bool)] = []
-    private var revoked = false
+    private var loadLog: [String] = []
+    private var warmed = false
+    private var gpu = false
+    private var lastLoadAllowedGPU = false
+    private var stoppedReads = 0
 
     var calls: [(call: String, allowGPU: Bool)] { lock.withLock { log } }
+    var loads: [String] { lock.withLock { loadLog } }
+    var cancelledReads: Int { lock.withLock { stoppedReads } }
     var transcribeDelay: UInt64 = 0
-    var gpuRevoked: Bool {
-        get { lock.withLock { revoked } }
-        set { lock.withLock { revoked = newValue } }
+    var loadError: Error?
+    /// What a stream's `finish()` throws (the engine's audio converter failed).
+    var streamError: Error?
+    /// The device has a GPU the engine can use (never in the Simulator).
+    var gpuAvailable: Bool {
+        get { lock.withLock { gpu } }
+        set { lock.withLock { gpu = newValue } }
     }
 
     var name: String { stub.name }
@@ -446,13 +584,38 @@ private final class WatchingEngine: SpeechEngine, @unchecked Sendable {
 
     func isInstalled(_ model: SpeechModelInfo) -> Bool { stub.isInstalled(model) }
 
-    func warmUp() async {
-        note("warmUp", false)
+    func warmUp(allowGPU: Bool) async {
+        let first = lock.withLock { () -> Bool in
+            guard !warmed else { return false }
+            warmed = true
+            gpu = gpu && allowGPU
+            return true
+        }
+
+        if first {
+            note("warmUp", allowGPU)
+        }
+    }
+
+    var isWarmedUp: Bool { lock.withLock { warmed } }
+    var isGPUAvailable: Bool { lock.withLock { warmed && gpu } }
+
+    func loadedModelUsesGPU() async -> Bool {
+        lock.withLock { lastLoadAllowedGPU && warmed && gpu }
     }
 
     func load(_ model: SpeechModelInfo, allowGPU: Bool) async throws {
+        await warmUp(allowGPU: allowGPU)
         note("load", allowGPU)
+        if let loadError {
+            throw loadError
+        }
+
         try await stub.load(model, allowGPU: allowGPU)
+        lock.withLock {
+            loadLog.append(model.id)
+            lastLoadAllowedGPU = allowGPU
+        }
     }
 
     func unload() async {
@@ -462,11 +625,12 @@ private final class WatchingEngine: SpeechEngine, @unchecked Sendable {
     func transcribe(_ samples: [Float], options: EngineOptions) async throws -> String {
         note("transcribe", options.allowGPU)
         if transcribeDelay > 0 {
-            try await Task.sleep(nanoseconds: transcribeDelay)
-        }
-
-        if options.allowGPU && gpuRevoked {
-            throw SpeechEngineError.failed("GPU work isn't allowed in the background.")
+            do {
+                try await Task.sleep(nanoseconds: transcribeDelay)
+            } catch {
+                lock.withLock { stoppedReads += 1 }
+                throw SpeechEngineError.cancelled
+            }
         }
 
         return try await stub.transcribe(samples, options: options)
@@ -474,7 +638,7 @@ private final class WatchingEngine: SpeechEngine, @unchecked Sendable {
 
     func makeStream(options: EngineOptions) async throws -> SpeechStreaming {
         note("stream", options.allowGPU)
-        return WatchedStream(try await stub.makeStream(options: options)) { [weak self] in
+        return WatchedStream(try await stub.makeStream(options: options), error: streamError) { [weak self] in
             self?.note("cancel stream", options.allowGPU)
         }
     }
@@ -486,16 +650,25 @@ private final class WatchingEngine: SpeechEngine, @unchecked Sendable {
 
 private final class WatchedStream: SpeechStreaming, @unchecked Sendable {
     private let stream: SpeechStreaming
+    private let error: Error?
     private let cancelled: @Sendable () -> Void
 
-    init(_ stream: SpeechStreaming, cancelled: @escaping @Sendable () -> Void) {
+    init(_ stream: SpeechStreaming, error: Error?, cancelled: @escaping @Sendable () -> Void) {
         self.stream = stream
+        self.error = error
         self.cancelled = cancelled
     }
 
     func accept(_ samples: [Float]) { stream.accept(samples) }
     var partialText: String { stream.partialText }
-    func finish() async throws -> String { try await stream.finish() }
+
+    func finish() async throws -> String {
+        if let error {
+            throw error
+        }
+
+        return try await stream.finish()
+    }
 
     func cancel() {
         cancelled()
