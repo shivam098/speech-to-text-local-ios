@@ -50,8 +50,6 @@ final class KeyboardModel: ObservableObject {
     /// Keyboard results typed or dismissed (or cancelled with ✕) by any keyboard (`SettingsStore.handledResults`,
     /// shared by keyboard processes): never offered again. Showing one as a chip settles nothing.
     private var settledResults: Set<UUID>
-    /// `language`, following the session's unless a change made here is still on its way to the app.
-    private var languageSync: KeyboardLanguage
     private var deleteTimer: Timer?
     private var deleteRepeats = 0
 
@@ -59,8 +57,7 @@ final class KeyboardModel: ObservableObject {
         let now = Date()
         machine = KeyboardFlowMachine(now: now)
         state = machine.state
-        languageSync = KeyboardLanguage(SettingsStore.shared.load().language)
-        language = languageSync.language
+        language = SettingsStore.shared.load().language
         settledResults = SettingsStore.shared.handledResults()
     }
 
@@ -83,8 +80,6 @@ final class KeyboardModel: ObservableObject {
         let full = controller.hasFullAccess
         if full {
             store.noteKeyboardShown(hasFullAccess: true)
-            languageSync.load(store.load().language)
-            language = languageSync.language
             // Another keyboard process may have typed or dismissed results meanwhile.
             settledResults = store.handledResults()
             if observation == nil {
@@ -201,12 +196,9 @@ final class KeyboardModel: ObservableObject {
 
     func toggleLanguage() {
         notice = nil
-        let now = Date()
-        let command = languageSync.toggle(with: snapshot, now: now)
-        let new = languageSync.language
-        language = new
-        store.update { $0.language = new }
-        if let command {
+        let choice = store.keyboardLanguage(with: snapshot, togglingFrom: language)
+        language = choice.language
+        if let command = choice.command {
             send(command)
         }
 
@@ -386,11 +378,12 @@ final class KeyboardModel: ObservableObject {
         if message != machine.message {
             message = machine.message
         }
-        if let command = languageSync.sync(with: machine.snapshot, now: Date()) {
+        let choice = store.keyboardLanguage(with: machine.snapshot)
+        if let command = choice.command {
             send(command)
         }
-        if language != languageSync.language {
-            language = languageSync.language
+        if language != choice.language {
+            language = choice.language
         }
 
         // A keyboard dictation that ended while this keyboard wasn't looking (closed, or in another app): offered here.

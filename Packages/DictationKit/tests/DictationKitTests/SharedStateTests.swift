@@ -339,6 +339,33 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertFalse(store.keyboardHasFullAccess)
     }
 
+    func testReplacementKeyboardKeepsTheUnsentChoiceAndItsEventualReceipt() throws {
+        let now = Date()
+        func keyboard() -> SettingsStore { SettingsStore(defaults: UserDefaults(suiteName: suite)!) }
+        let old = FlowSnapshot(phase: .ready, heartbeat: now.addingTimeInterval(-12), language: .english)
+        let first = keyboard().keyboardLanguage(with: old, togglingFrom: .english, now: now)
+        XCTAssertNil(first.command)
+        XCTAssertEqual(keyboard().load().language, .hindiEnglish)
+
+        // The first keyboard died before its ping reply. An off reply to its replacement isn't a session receipt.
+        let off = FlowSnapshot(phase: .off, heartbeat: now, language: .english)
+        XCTAssertEqual(keyboard().keyboardLanguage(with: off, now: now).language, .hindiEnglish)
+        let live = FlowSnapshot(phase: .ready, heartbeat: now, language: .english)
+        let choice = keyboard().keyboardLanguage(with: live, now: now)
+        let command = try XCTUnwrap(choice.command)
+        XCTAssertEqual(command.language, .hindiEnglish)
+        let next = keyboard().keyboardLanguage(with: live, now: now)
+        XCTAssertNil(next.command, "a replacement also remembers the in-flight command")
+        XCTAssertEqual(next.language, .hindiEnglish)
+
+        var ack = live
+        ack.language = .hindiEnglish
+        ack.receipts = [.init(.setLanguage, command.id)]
+        XCTAssertNil(keyboard().keyboardLanguage(with: ack, now: now).command)
+        XCTAssertEqual(keyboard().keyboardLanguage(with: live, now: now).language, .english,
+                       "after a receipt, ordinary session changes are followed")
+    }
+
     /// A keyboard result typed or dismissed isn't offered again, also not by a keyboard process started later; one only
     /// kept in History still is, until it's too old.
     func testTypedOrDismissedResultsAreNotOfferedAgainAfterTheKeyboardRestarts() {

@@ -168,6 +168,7 @@ final class FlowController: ObservableObject {
     }
 
     func startSession() {
+        reloadSettings()
         lastEnd = nil
         send(.startSession(now: Date()))
     }
@@ -515,9 +516,14 @@ final class FlowController: ObservableObject {
     }
 
     func drainInbox() {
-        for command in mailbox.receive() {
+        for var command in mailbox.receive() {
             if command.kind == .start || command.kind == .setLanguage {
                 reloadSettings()
+            }
+            if command.kind == .setLanguage {
+                // The keyboard saves its choice before sending. Receipt an older queued command without letting it
+                // overwrite a newer choice from another keyboard or from the app.
+                command.language = settings.language
             }
 
             Log.flow.info("keyboard → \(command.kind.rawValue, privacy: .public)")
