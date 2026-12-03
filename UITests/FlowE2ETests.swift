@@ -348,6 +348,66 @@ final class FlowE2ETests: XCTestCase {
         XCTAssertTrue(waitForStatus("Session off"), "End dictation session didn't end the session")
     }
 
+    /// The "Dictation session" control, added to Control Center and used on the Lock Screen with the app in the
+    /// background, as the Action button would: on shows the Live Activity and turns the microphone on, off ends the
+    /// session and the Live Activity. Then on again, and the Live Activity's End ends it. (iOS 18 and later.)
+    func test10ControlAndLiveActivity() throws {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        launchApp(audio: env["E2E_AUDIO_EN"])
+        openTab("Flow")
+        XCTAssertTrue(waitForStatus("Session off"), "a session was already on")
+        XCUIDevice.shared.press(.home)
+        sleep(2)
+        addSessionControl(springboard)
+
+        XCUIDevice.shared.perform(NSSelectorFromString("pressLockButton"))
+        sleep(2)
+        XCUIDevice.shared.press(.home)
+        sleep(2)
+        openControlCenter(springboard)
+        let control = sessionControl(springboard)
+        guard control.waitForExistence(timeout: 5) else {
+            saveHierarchy(springboard, "22-control-not-found")
+            return XCTFail("no Dictation session control in Control Center")
+        }
+
+        screenshot("22-lock-screen-control-off")
+        control.tap()
+        sleep(3)
+        saveHierarchy(springboard, "23-control-on")
+        closeControlCenterOnLockScreen(springboard)
+        let end = springboard.buttons["End dictation session"].firstMatch
+        XCTAssertTrue(end.waitForExistence(timeout: 15), "the control didn't show the Live Activity")
+        XCTAssertTrue(springboard.staticTexts["Mic on"].waitForExistence(timeout: 15), "the Live Activity doesn't say the microphone is on")
+        screenshot("23-lock-screen-live-activity-mic-on")
+        saveHierarchy(springboard, "23-lock-screen-live-activity-mic-on")
+
+        openControlCenter(springboard)
+        let on = sessionControl(springboard)
+        XCTAssertTrue(on.waitForExistence(timeout: 5))
+        XCTAssertTrue("\(on.label) \(on.value ?? "")".contains("Mic on"), "the control doesn't show the session on: \(on.label) \(on.value ?? "")")
+        screenshot("24-lock-screen-control-on")
+        on.tap()
+        sleep(3)
+        closeControlCenterOnLockScreen(springboard)
+        XCTAssertTrue(end.waitForNonExistence(timeout: 15), "turning the control off didn't end the Live Activity")
+        screenshot("25-lock-screen-control-turned-off")
+
+        openControlCenter(springboard)
+        sessionControl(springboard).tap()
+        sleep(3)
+        closeControlCenterOnLockScreen(springboard)
+        XCTAssertTrue(end.waitForExistence(timeout: 15), "the control didn't show the Live Activity again")
+        end.tap()
+        XCTAssertTrue(end.waitForNonExistence(timeout: 15), "End in the Live Activity didn't end the session")
+        screenshot("26-lock-screen-live-activity-ended")
+
+        unlock(springboard)
+        app.activate()
+        openTab("Flow")
+        XCTAssertTrue(waitForStatus("Session off"), "the session is still on")
+    }
+
     /// A shortcut's tile in the Shortcuts app: its icon is the button that runs it (the title under it isn't).
     private func shortcut(_ title: String, in shortcuts: XCUIApplication) -> XCUIElement {
         shortcuts.otherElements[title].buttons.firstMatch
@@ -723,6 +783,110 @@ final class FlowE2ETests: XCTestCase {
 
         XCTFail("the field has \"\(text)\", expected one of \(alternatives)")
         return text
+    }
+
+    // MARK: Control Center and the Lock Screen
+
+    private static let sessionControlKind = "com.speechtotextlocal.app.control.session"
+
+    private func sessionControl(_ springboard: XCUIApplication) -> XCUIElement {
+        springboard.buttons.matching(NSPredicate(
+            format: "identifier == %@ OR label BEGINSWITH %@", Self.sessionControlKind, "Dictation")).firstMatch
+    }
+
+    /// Control Center › + › Add a Control › "Dictation session", unless it's there already.
+    private func addSessionControl(_ springboard: XCUIApplication) {
+        closeControlCenter(springboard)
+        openControlCenter(springboard)
+        guard !sessionControl(springboard).exists else {
+            closeControlCenter(springboard)
+            return
+        }
+
+        let plus = springboard.buttons["Add Controls"].firstMatch
+        XCTAssertTrue(plus.waitForExistence(timeout: 5), "no 'Add Controls' in Control Center")
+        plus.tap()
+        sleep(2)
+        let add = springboard.buttons["Add a Control"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 5), "Control Center didn't enter edit mode")
+        add.tap()
+        sleep(2)
+        let search = springboard.searchFields["Search Controls"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5), "the controls gallery didn't open")
+        search.tap()
+        search.typeText("Speech To Text Local")
+        sleep(2)
+        let control = springboard.buttons[Self.sessionControlKind].firstMatch
+        guard control.waitForExistence(timeout: 5) else {
+            saveHierarchy(springboard, "22-control-gallery")
+            return XCTFail("'Dictation session' isn't in the controls gallery")
+        }
+
+        screenshot("22a-control-gallery")
+        control.tap()
+        sleep(2)
+        if springboard.buttons["Add a Control"].exists {
+            XCUIDevice.shared.press(.home)
+            sleep(2)
+        }
+
+        closeControlCenter(springboard)
+    }
+
+    private func openControlCenter(_ springboard: XCUIApplication) {
+        let from = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.005))
+        let to = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.6))
+        from.press(forDuration: 0.1, thenDragTo: to)
+        sleep(2)
+    }
+
+    private func closeControlCenterOnLockScreen(_ springboard: XCUIApplication) {
+        let from = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.995))
+        let to = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        from.press(forDuration: 0.05, thenDragTo: to)
+        sleep(2)
+    }
+
+    /// Leaves the controls gallery and Control Center's edit mode, then closes Control Center.
+    private func closeControlCenter(_ springboard: XCUIApplication) {
+        for _ in 0..<5 {
+            let close = springboard.buttons["Close"].firstMatch
+            if springboard.searchFields["Search Controls"].exists, close.exists {
+                close.tap()
+            } else if springboard.buttons["Add a Control"].exists {
+                XCUIDevice.shared.press(.home)
+            } else if springboard.buttons["Add Controls"].exists {
+                closeControlCenterOnLockScreen(springboard)
+            } else {
+                return
+            }
+
+            sleep(2)
+        }
+
+        XCTAssertFalse(springboard.buttons["Add Controls"].exists, "Control Center is still open")
+    }
+
+    private func unlock(_ springboard: XCUIApplication) {
+        XCUIDevice.shared.press(.home)
+        sleep(1)
+        let from = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98))
+        let to = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        from.press(forDuration: 0.05, thenDragTo: to)
+        sleep(2)
+    }
+
+    /// The accessibility tree next to the screenshots, to see why an element wasn't found.
+    private func saveHierarchy(_ target: XCUIApplication, _ name: String) {
+        let text = target.debugDescription
+        let attachment = XCTAttachment(string: text)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        if let folder = env["E2E_SCREENSHOTS"], !folder.isEmpty {
+            try? text.write(
+                to: URL(fileURLWithPath: folder).appendingPathComponent("\(name).txt"), atomically: true, encoding: .utf8)
+        }
     }
 
     private func screenshot(_ name: String) {

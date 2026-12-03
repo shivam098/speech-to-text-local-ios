@@ -25,6 +25,15 @@ enum SessionStartOutcome: Equatable {
     case failed(String)
 }
 
+/// How the "Dictation session" control's start went.
+enum ControlStartOutcome: Equatable {
+    case ready
+    case stillStarting
+    /// The microphone permission hasn't been asked yet: only the app on screen can ask it.
+    case needsForeground
+    case failed(String)
+}
+
 /// How "End dictation session" (the intent) left things.
 enum SessionEndOutcome: Equatable {
     case noSession
@@ -95,11 +104,29 @@ final class FlowController: ObservableObject {
     /// newer one came. While an interruption is on (`began` without its `ended`), only its end resumes the microphone.
     private var interruptionEvent = 0
     private var interruptionActive = false
+    private let paths: FlowPaths
+    /// The Live Activity: on while a session is (or the microphone is), so the control can record from the background.
+    let liveActivity: LiveActivityPresenting
+    private let reloadControls: () -> Void
+    /// What the Live Activity, the control and `status.json` show now.
+    private(set) var lastStatus: DictationStatus?
+    /// The session a Live Activity was last started for: one dismissed by the user is shown again only by the control
+    /// or with the app on screen (iOS refuses other starts from the background).
+    private var liveActivitySession: UUID?
 
     static let micOffMessage = "Microphone access is off. Turn it on in Settings › Speech To Text Local."
 
-    init(engine: SpeechEngine = SpeechEngines.make(), settingsStore: SettingsStore = .shared, paths: FlowPaths = .shared) {
+    init(
+        engine: SpeechEngine = SpeechEngines.make(),
+        settingsStore: SettingsStore = .shared,
+        paths: FlowPaths = .shared,
+        liveActivity: LiveActivityPresenting? = nil,
+        reloadControls: @escaping () -> Void = DictationControls.reload
+    ) {
         self.engine = engine
+        self.paths = paths
+        self.liveActivity = liveActivity ?? LiveActivities.make()
+        self.reloadControls = reloadControls
         let host = EngineHost(engine: engine)
         self.host = host
         self.settingsStore = settingsStore
@@ -141,6 +168,9 @@ final class FlowController: ObservableObject {
         // Commands left from before the app started are stale: their keyboard has given up.
         mailbox.clearInbox()
         publish(.state)
+        // A Live Activity left from before (the app was killed with a session on) shows a session that's gone.
+        self.liveActivity.endLeftovers()
+        syncStatus()
         observation = DarwinNotifier.shared.observe(FlowSignal.keyboardToApp) { [weak self] _ in
             MainActor.assumeIsolated { self?.drainInbox() }
         }
@@ -182,7 +212,81 @@ final class FlowController: ObservableObject {
     /// session stays to finish a dictation.
     func startSessionAndWait(timeout: TimeInterval = 30) async -> SessionStartOutcome {
         open(FlowURL.startSession)
-        let attempt = machine.attempts
+        return await waitUntilStarted(since: machine.attempts, timeout: timeout)
+    }
+
+    /// The "Dictation session" control (Control Center, the Lock Screen, the Action button), with the app perhaps in
+    /// the background: shows the Live Activity first (iOS stops an audio-recording intent that records without one,
+    /// and lets the app start one from the background only now), then starts the session and waits as
+    /// `startSessionAndWait` does. Without the Live Activity it doesn't turn the microphone on, and if it was on, the
+    /// session ends. `canPrompt`: the app is on screen to ask for the microphone permission.
+    func startSessionFromControl(canPrompt: Bool, timeout: TimeInterval = 30) async -> ControlStartOutcome {
+        if AudioPipeline.testAudioURL == nil {
+            micPermission = AVAudioApplication.shared.recordPermission
+            switch micPermission {
+            case .denied:
+                return .failed(Self.micOffMessage)
+            case .undetermined where !canPrompt:
+                return .needsForeground
+            default:
+                break
+            }
+        }
+
+        if !liveActivity.isShowing {
+            let now = currentStatus(Date())
+            let shown = now.isOn ? now : DictationStatus(
+                sessionID: now.sessionID, display: .starting, micOn: now.micOn, sessionStartedAt: now.sessionStartedAt,
+                language: now.language, modelLabel: now.modelLabel, updatedAt: now.updatedAt)
+            if let failure = startLiveActivity(shown) {
+                guard audio.isRunning else { return .failed(failure) }
+                await turnMicOffWithoutLiveActivity()
+                return .failed("\(failure) The session was ended, so the microphone is off.")
+            }
+        }
+
+        startSession()
+        liveActivitySession = machine.session?.id ?? liveActivitySession
+        switch await waitUntilStarted(since: machine.attempts, timeout: timeout) {
+        case .ready: return .ready
+        case .stillStarting: return .stillStarting
+        case .failed(let message): return .failed(message)
+        }
+    }
+
+    /// The control turned off, or the Live Activity's End: ends the session as "End dictation session" does. If the
+    /// microphone stays on (for the dictation pad), so does a Live Activity (iOS stops the app otherwise).
+    @discardableResult
+    func endSessionFromControl() async -> SessionEndOutcome {
+        let outcome = await endSessionAndWait()
+        if audio.isRunning, !liveActivity.isShowing, startLiveActivity(currentStatus(Date())) != nil {
+            await turnMicOffWithoutLiveActivity()
+        }
+
+        return outcome
+    }
+
+    /// No Live Activity can be shown with the microphone on: the session and the app's dictation end, and the
+    /// microphone goes off.
+    private func turnMicOffWithoutLiveActivity() async {
+        if hasSession {
+            _ = await endSessionAndWait()
+        }
+
+        cancelAppDictation()
+        let deadline = Date().addingTimeInterval(2)
+        while audio.isRunning, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        if audio.isRunning {
+            audio.stop()
+        }
+
+        syncAudioState()
+    }
+
+    private func waitUntilStarted(since attempt: Int, timeout: TimeInterval) async -> SessionStartOutcome {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             if let failure = machine.startFailure, failure.attempt >= attempt {
@@ -294,6 +398,10 @@ final class FlowController: ObservableObject {
         historyRevision += 1
         drainInbox()
         send(.tick(now: Date()))
+        // A session started with the app in the background, whose Live Activity iOS refused or the user dismissed.
+        if let status = lastStatus, status.sessionID != nil, !liveActivity.isShowing {
+            startLiveActivity(status)
+        }
     }
 
     /// The app is resigning active (leaving the screen, or covered by Control Center or a call): iOS allows no GPU work
@@ -463,6 +571,73 @@ final class FlowController: ObservableObject {
         if isEnding != ending {
             isEnding = ending
         }
+
+        syncStatus()
+    }
+
+    private func currentStatus(_ now: Date) -> DictationStatus {
+        DictationStatus(snapshot: machine.snapshot, micOn: micActive, ending: isEnding, now: now)
+    }
+
+    /// The Live Activity, the control and `status.json` follow the session and the microphone as they are: changed
+    /// when what they show does, and `status.json` renewed by the heartbeat while a session (or the microphone) is on.
+    private func syncStatus(heartbeat: Bool = false) {
+        let now = Date()
+        let status = currentStatus(now)
+        let previous = lastStatus
+        let changed = !status.showsSame(as: previous)
+        let wasStale = previous?.isStale(at: now) ?? false
+        guard changed || (heartbeat && (status.sessionID != nil || status.micOn)) else { return }
+        do {
+            try status.write(to: paths)
+        } catch {
+            Log.flow.error("couldn't write the status: \(error.localizedDescription, privacy: .public)")
+        }
+
+        lastStatus = status
+        if changed {
+            showInLiveActivity(status)
+        }
+
+        if changed && (previous?.display != status.display || previous?.isOn != status.isOn) || wasStale {
+            reloadControls()
+        }
+    }
+
+    private func showInLiveActivity(_ status: DictationStatus) {
+        if liveActivity.isShowing {
+            if status.sessionID == nil && !status.micOn {
+                liveActivity.end(status)
+                liveActivitySession = nil
+            } else {
+                liveActivity.update(status, staleDate: liveActivityStaleDate())
+            }
+        } else if let session = status.sessionID, session != liveActivitySession || isAppActive {
+            startLiveActivity(status)
+        }
+    }
+
+    /// Shows the Live Activity (or updates the one showing); says why not if it can't.
+    @discardableResult
+    private func startLiveActivity(_ status: DictationStatus) -> String? {
+        liveActivitySession = status.sessionID ?? machine.session?.id
+        do {
+            try liveActivity.start(status, staleDate: liveActivityStaleDate())
+            return nil
+        } catch {
+            Log.flow.error("no Live Activity: \(error.localizedDescription, privacy: .public)")
+            return error.localizedDescription
+        }
+    }
+
+    /// When the Live Activity shows it may be out of date: after the session would have ended, if the app no longer
+    /// updates it (it was killed).
+    private func liveActivityStaleDate() -> Date {
+        if let expiresAt = machine.expiresAt {
+            return expiresAt.addingTimeInterval(30)
+        }
+
+        return Date().addingTimeInterval(machine.maxDictation + machine.idleTimeout + 60)
     }
 
     /// Turns the microphone off once nothing needs it: no session (or one that's ending), no dictation listening, and
@@ -512,6 +687,7 @@ final class FlowController: ObservableObject {
     private func tick() {
         drainInbox()
         send(.tick(now: Date()))
+        syncStatus(heartbeat: true)
     }
 
     func drainInbox() {
