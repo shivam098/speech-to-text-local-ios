@@ -11,10 +11,11 @@ final class KeyboardFlowMachineTests: XCTestCase {
         heartbeat: TimeInterval = 0,
         dictation: DictationProgress? = nil,
         result: DictationResult? = nil,
-        receipts: [FlowReceipt] = []
+        receipts: [FlowReceipt] = [],
+        language: SpeechLanguage = .english
     ) -> FlowSnapshot {
         FlowSnapshot(
-            sessionID: phase == .off ? nil : UUID(), phase: phase, heartbeat: at(heartbeat), language: .english,
+            sessionID: phase == .off ? nil : UUID(), phase: phase, heartbeat: at(heartbeat), language: language,
             modelLabel: "English", engineName: "Test", dictation: dictation, results: result.map { [$0] } ?? [],
             receipts: receipts)
     }
@@ -509,5 +510,54 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(k.handle(.tick(now: at(end))), [])
         XCTAssertEqual(k.state, .ready)
         XCTAssertEqual(k.message, "The text didn't arrive in time. It will be in History.")
+    }
+
+    func testALanguageChangeHoldsUntilTheAppHasReadIt() throws {
+        var language = KeyboardLanguage(.english)
+        let first = try XCTUnwrap(language.toggle(liveSession: true, now: at(0)))
+        XCTAssertEqual(first.kind, .setLanguage)
+        XCTAssertEqual(first.language, .hindiEnglish)
+
+        // A slow app: its snapshots without the receipt don't switch the keyboard back, however late.
+        language.sync(with: snapshot(.ready, heartbeat: 3), now: at(3))
+        language.load(.english)
+        XCTAssertEqual(language.language, .hindiEnglish)
+
+        // Switched again before the app answered: only the last change sent counts.
+        let second = try XCTUnwrap(language.toggle(liveSession: true, now: at(4)))
+        language.sync(
+            with: snapshot(.ready, heartbeat: 5, receipts: [.init(.setLanguage, first.id)], language: .hindiEnglish),
+            now: at(5))
+        XCTAssertEqual(language.language, .english)
+        XCTAssertNotNil(language.pending)
+
+        let both: [FlowReceipt] = [.init(.setLanguage, first.id), .init(.setLanguage, second.id)]
+        language.sync(with: snapshot(.ready, heartbeat: 6, receipts: both), now: at(6))
+        XCTAssertNil(language.pending)
+        XCTAssertEqual(language.language, .english)
+
+        // Read: from then on, the session's language (changed in the app, say).
+        language.sync(with: snapshot(.ready, heartbeat: 7, language: .hindiEnglish), now: at(7))
+        XCTAssertEqual(language.language, .hindiEnglish)
+    }
+
+    func testALanguageChangeTheAppNeverReadsIsGivenUp() throws {
+        var language = KeyboardLanguage(.english)
+        _ = try XCTUnwrap(language.toggle(liveSession: true, now: at(0)))
+        language.sync(with: snapshot(.ready, heartbeat: FlowTiming.commandMaxAge), now: at(FlowTiming.commandMaxAge))
+        XCTAssertEqual(language.language, .hindiEnglish)
+
+        // The app ignores it by now: the keyboard shows what the session uses.
+        let late = FlowTiming.commandMaxAge + 0.5
+        language.sync(with: snapshot(.ready, heartbeat: late), now: at(late))
+        XCTAssertEqual(language.language, .english)
+        XCTAssertNil(language.pending)
+
+        // No session: the setting is enough, nothing is sent and the setting is read as the keyboard appears.
+        XCTAssertNil(language.toggle(liveSession: false, now: at(20)))
+        XCTAssertEqual(language.language, .hindiEnglish)
+        XCTAssertNil(language.pending)
+        language.load(.english)
+        XCTAssertEqual(language.language, .english)
     }
 }
