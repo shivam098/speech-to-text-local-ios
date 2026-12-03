@@ -106,6 +106,9 @@ final class FlowController: ObservableObject {
         }
         #endif
 
+        // Dictations over 30 days old leave the file, not just the list (the keyboard reads it as it is).
+        history.prune()
+
         let settings = settingsStore.load()
         self.settings = settings
         machine = FlowSessionMachine(

@@ -164,6 +164,97 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(items.first?.text, "note 504")
         XCTAssertFalse(items.contains { $0.text == "old" })
     }
+
+    func testPruningIsWrittenToTheFileButTheKeyboardsReadsNeverWrite() throws {
+        let store = HistoryStore(url: FlowPaths(root: root).history)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        store.add("old note", source: HistoryStore.sourceKeyboard, at: start)
+        store.add("new note", source: HistoryStore.sourceKeyboard, at: start.addingTimeInterval(24 * 3600))
+        let late = start.addingTimeInterval(30.5 * 24 * 3600)
+        let file = { try String(contentsOf: store.url, encoding: .utf8) }
+
+        XCTAssertEqual(store.recent(now: late).map(\.excerpt), ["new note"])
+        _ = store.item(for: try XCTUnwrap(store.recent(now: start).last), now: late)
+        XCTAssertTrue(try file().contains("old note"), "the keyboard only reads")
+
+        XCTAssertEqual(store.load(now: late).map(\.text), ["new note"])
+        XCTAssertFalse(try file().contains("old note"))
+        store.prune(now: start.addingTimeInterval(32 * 24 * 3600))
+        XCTAssertEqual(try file(), "")
+    }
+
+    func testTheKeyboardsListIsTheNewestExcerptsWithinItsBounds() throws {
+        let store = HistoryStore(url: FlowPaths(root: root).history)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let long = String(repeating: "pull request é\n", count: 400)
+        for i in 0..<30 {
+            store.add(i == 27 ? long : "note \(i)", source: HistoryStore.sourcePad, at: start.addingTimeInterval(Double(i)))
+        }
+
+        let now = start.addingTimeInterval(60)
+        let list = store.recent(limit: 5, excerptLength: 20, now: now)
+        XCTAssertEqual(list.map(\.isComplete), [true, true, false, true, true])
+        XCTAssertEqual(list.map(\.excerpt)[0...1], ["note 29", "note 28"])
+        XCTAssertEqual(list[2].excerpt, String(long.prefix(20)))
+        XCTAssertEqual(list[2].source, HistoryStore.sourcePad)
+
+        // 30 lines of ~6 KB: the first 64 KB chunk holds about ten of them; nothing past `maxBytes` is read.
+        for i in 0..<30 {
+            store.add(String(repeating: "\(i) ", count: 3000), source: HistoryStore.sourceKeyboard, at: now.addingTimeInterval(Double(i)))
+        }
+
+        let bounded = store.recent(limit: 100, maxBytes: 64 * 1024, now: now.addingTimeInterval(60))
+        XCTAssertGreaterThan(bounded.count, 5)
+        XCTAssertLessThan(bounded.count, 15)
+        XCTAssertTrue(bounded[0].excerpt.hasPrefix("29 29 "))
+        XCTAssertEqual(store.recent(limit: 100, now: now.addingTimeInterval(60)).count, 60)
+    }
+
+    func testAnExcerptCutInsideACharacterOrAnEscapeIsStillTheStartOfItsText() throws {
+        let store = HistoryStore(url: FlowPaths(root: root).history)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        // 3-byte Devanagari letters and 3-byte escaped line breaks ("a\n"), cut mid-character and mid-escape.
+        let hindi = String(repeating: "नमस्ते दुनिया ", count: 40)
+        let lines = String(repeating: "a\n", count: 300)
+        store.add(hindi, source: HistoryStore.sourceKeyboard, at: now)
+        store.add(lines, source: HistoryStore.sourceKeyboard, at: now.addingTimeInterval(1))
+
+        let list = store.recent(excerptLength: 50, now: now.addingTimeInterval(2))
+        XCTAssertEqual(list.count, 2)
+        for (excerpt, text) in zip(list, [lines, hindi]) {
+            XCTAssertFalse(excerpt.isComplete)
+            XCTAssertFalse(excerpt.excerpt.isEmpty)
+            XCTAssertFalse(excerpt.excerpt.contains("\u{FFFD}"))
+            XCTAssertFalse(excerpt.excerpt.hasSuffix("\\"))
+            XCTAssertTrue(text.unicodeScalars.starts(with: excerpt.excerpt.unicodeScalars))
+            XCTAssertEqual(store.item(for: excerpt, now: now.addingTimeInterval(3))?.text, text)
+        }
+    }
+
+    func testTheChosenDictationIsReadInFullOnlyWhileItsStillInHistory() throws {
+        let store = HistoryStore(url: FlowPaths(root: root).history)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = "First line\nsecond\tline, with a backslash \\ and more words after it."
+        store.add(first, source: HistoryStore.sourceKeyboard, at: now)
+        store.add("Second note.", source: HistoryStore.sourcePad, at: now.addingTimeInterval(1))
+        let list = store.recent(excerptLength: 12, now: now.addingTimeInterval(2))
+        let excerpt = try XCTUnwrap(list.last)
+        XCTAssertEqual(excerpt.excerpt, String(first.prefix(12)))
+        XCTAssertEqual(store.item(for: excerpt, now: now.addingTimeInterval(2))?.text, first)
+
+        // A newer dictation moves every line: it's found anyway.
+        store.add("Third note.", source: HistoryStore.sourceKeyboard, at: now.addingTimeInterval(3))
+        XCTAssertEqual(store.item(for: excerpt, now: now.addingTimeInterval(4))?.text, first)
+        XCTAssertNil(store.item(for: excerpt, now: now.addingTimeInterval(31 * 24 * 3600)), "expired")
+
+        store.delete(try XCTUnwrap(store.load(now: now.addingTimeInterval(4)).last), now: now.addingTimeInterval(4))
+        XCTAssertNil(store.item(for: excerpt, now: now.addingTimeInterval(5)), "deleted")
+        let second = try XCTUnwrap(list.first)
+        XCTAssertEqual(store.item(for: second, now: now.addingTimeInterval(5))?.text, "Second note.")
+        store.clear()
+        XCTAssertNil(store.item(for: second, now: now.addingTimeInterval(5)))
+        XCTAssertEqual(store.recent(now: now), [])
+    }
 }
 
 final class SettingsStoreTests: XCTestCase {

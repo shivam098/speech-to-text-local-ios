@@ -24,9 +24,9 @@ final class KeyboardModel: ObservableObject {
     /// A dictation that wasn't typed here (it was started in another app or text box): "Insert here".
     @Published private(set) var pendingInsert: DictationResult?
     @Published private(set) var canUndo = false
-    /// The clock key's list: recent dictations from History, to type again.
+    /// The clock key's list: recent dictations from History (the start of each), to type again.
     @Published private(set) var showingHistory = false
-    @Published private(set) var recent: [HistoryItem] = []
+    @Published private(set) var recent: [HistoryExcerpt] = []
     @Published private(set) var needsGlobeKey = false
     @Published private(set) var returnKeyTitle = "return"
 
@@ -93,6 +93,10 @@ final class KeyboardModel: ObservableObject {
         // into this text box unless it was started here.
         snapshot = full ? mailbox.readSnapshot() : nil
         run(machine.handle(.appeared(hasFullAccess: full, hostID: controller.hostID, snapshot: snapshot, now: Date())))
+        if showingHistory {
+            // History may have changed while the keyboard was away (new dictations, deleted or expired ones).
+            loadRecent()
+        }
     }
 
     func detach(_ controller: KeyboardViewController) {
@@ -282,13 +286,25 @@ final class KeyboardModel: ObservableObject {
             return
         }
 
-        recent = Array(HistoryStore.shared.load().prefix(20))
+        loadRecent()
         showingHistory = true
     }
 
-    /// Types a dictation from History again, where the cursor is.
-    func insertHistory(_ item: HistoryItem) {
+    /// The newest 20, read without loading the whole file (keyboards get very little memory).
+    private func loadRecent() {
+        recent = HistoryStore.shared.recent(limit: 20)
+    }
+
+    /// Types a dictation from History again, where the cursor is: read in full now, if it's still there.
+    func insertHistory(_ excerpt: HistoryExcerpt) {
         guard let proxy else { return }
+        guard let item = HistoryStore.shared.item(for: excerpt) else {
+            notice = "That dictation is no longer in History."
+            loadRecent()
+            return
+        }
+
+        notice = nil
         let before = proxy.documentContextBeforeInput ?? ""
         var typed: TypedText?
         type((before.isEmpty || before.last?.isWhitespace == true ? "" : " ") + item.text, noting: &typed)

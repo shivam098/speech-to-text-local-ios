@@ -133,7 +133,7 @@ struct KeyboardView: View {
                     Button {
                         model.insertHistory(item)
                     } label: {
-                        Text(item.text)
+                        Text(item.isComplete ? item.excerpt : item.excerpt + "…")
                             .font(.callout)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
