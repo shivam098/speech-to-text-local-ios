@@ -99,7 +99,7 @@ struct KeyboardView: View {
                 return message
             }
 
-            return model.isStubEngine ? "\(model.modelLabel) · stub engine" : model.modelLabel
+            return model.modelLabel
         case .starting: return "Starting…"
         case .listening: return "Listening · \(model.language.title)"
         case .finishing: return "Writing…"

@@ -49,8 +49,7 @@ public enum SpeechTier: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// A speech model as the app shows it. Filled from the engine's catalog (`SpeechModelCatalog.all`), or from
-/// `SpeechModelInfo.placeholderCatalog` while the app runs on the stub engine.
+/// A speech model as the app shows it, filled from the engine's catalog (`SpeechModelCatalog.all`).
 public struct SpeechModelInfo: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let label: String
@@ -59,6 +58,8 @@ public struct SpeechModelInfo: Identifiable, Hashable, Codable, Sendable {
     public let approxBytes: Int64
     /// A streaming model: the preview grows word by word.
     public let streamsWordByWord: Bool
+    /// The memory the Mac's label asks for (6 GB for English accurate, 8 GB for Hindi + English accurate).
+    public let recommendedMemoryGB: Int?
 
     public init(
         id: String,
@@ -66,7 +67,8 @@ public struct SpeechModelInfo: Identifiable, Hashable, Codable, Sendable {
         language: SpeechLanguage,
         tier: SpeechTier,
         approxBytes: Int64,
-        streamsWordByWord: Bool
+        streamsWordByWord: Bool,
+        recommendedMemoryGB: Int? = nil
     ) {
         self.id = id
         self.label = label
@@ -74,6 +76,7 @@ public struct SpeechModelInfo: Identifiable, Hashable, Codable, Sendable {
         self.tier = tier
         self.approxBytes = approxBytes
         self.streamsWordByWord = streamsWordByWord
+        self.recommendedMemoryGB = recommendedMemoryGB
     }
 
     /// "82 MB".
@@ -81,7 +84,23 @@ public struct SpeechModelInfo: Identifiable, Hashable, Codable, Sendable {
         ByteCountFormatter.string(fromByteCount: approxBytes, countStyle: .file)
     }
 
-    /// The Mac's models and labels (ThumbFreeCore `ModelCatalog`), shown until the offline engine is built in.
+    /// Hindi + English, accurate: seconds per read on the CPU, too slow to re-read while you speak. The fast model's
+    /// reading is the preview, nothing is typed as you speak, and the whole dictation is read once when it's stopped.
+    public var readsOnceAtTheEnd: Bool {
+        language == .hindiEnglish && tier == .accurate
+    }
+
+    /// The memory advice when this iPhone has less (`physicalMemory` in bytes): "Needs 8 GB+ memory; this iPhone
+    /// has 6 GB."
+    public func memoryWarning(physicalMemory: UInt64) -> String? {
+        guard let needed = recommendedMemoryGB else { return nil }
+        // An "8 GB" iPhone reports about 7.98 billion bytes (7.4 GiB).
+        let gigabytes = Int((Double(physicalMemory) / 1_000_000_000).rounded())
+        guard gigabytes < needed else { return nil }
+        return "Needs \(needed) GB+ memory; this iPhone has \(gigabytes) GB."
+    }
+
+    /// The Mac's models and labels (ThumbFreeCore `ModelCatalog`), for the tests' stand-in engine.
     public static let placeholderCatalog: [SpeechModelInfo] = SpeechLanguage.allCases.flatMap { language in
         language.tiers.map { tier in
             let spec = ModelCatalog.forLanguage(
@@ -89,7 +108,8 @@ public struct SpeechModelInfo: Identifiable, Hashable, Codable, Sendable {
                 tier == .fast ? .standard : tier == .live ? .live : .accurate)
             return SpeechModelInfo(
                 id: spec.id, label: spec.label, language: language, tier: tier, approxBytes: spec.bytes,
-                streamsWordByWord: spec.streaming)
+                streamsWordByWord: spec.streaming,
+                recommendedMemoryGB: tier == .accurate ? (language == .english ? 6 : 8) : nil)
         }
     }
 }

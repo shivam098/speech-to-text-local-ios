@@ -60,8 +60,6 @@ final class KeyboardModel: ObservableObject {
         return snapshot.modelLabel
     }
 
-    var isStubEngine: Bool { snapshot?.engineName.lowercased().contains("stub") == true }
-
     // MARK: The keyboard on screen
 
     func attach(_ controller: KeyboardViewController) {

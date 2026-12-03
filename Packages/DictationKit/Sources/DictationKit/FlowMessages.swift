@@ -174,7 +174,7 @@ public struct FlowSnapshot: Codable, Equatable, Sendable {
     public var expiresAt: Date?
     public var language: SpeechLanguage
     public var modelLabel: String
-    /// "Offline models" or "Stub engine (no models yet)".
+    /// "Offline models".
     public var engineName: String
     public var dictation: DictationProgress?
     public var lastResult: DictationResult?

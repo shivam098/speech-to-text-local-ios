@@ -156,13 +156,6 @@ struct SessionCard: View {
 
             detail
             modelRow
-            if flow.engine.isStub {
-                Label(
-                    "Speech models aren't built into this version yet: a stand-in engine types sample sentences.",
-                    systemImage: "exclamationmark.triangle")
-                    .font(.footnote)
-                    .foregroundStyle(.orange)
-            }
 
             if flow.usesTestAudio {
                 Label("Test audio replaces the microphone (debug build).", systemImage: "waveform.badge.magnifyingglass")

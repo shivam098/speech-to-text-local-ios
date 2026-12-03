@@ -14,6 +14,10 @@ packages:
   # The flow session, the app <-> keyboard messages, settings, History and the Mac's text pipeline (ThumbFreeCore).
   DictationKit:
     path: Packages/DictationKit
+  # The offline models (English fast, live and accurate; Hindi + English fast and accurate). App target only: a
+  # keyboard gets about 50 MB of memory, less than any model needs. Needs scripts/fetch-engines.sh first.
+  OfflineSpeech:
+    path: Packages/OfflineSpeech
 targets:
   SpeechToTextLocal:
     type: application
@@ -22,6 +26,7 @@ targets:
       - path: SpeechToTextLocal
     dependencies:
       - package: DictationKit
+      - package: OfflineSpeech
       - target: SpeechToTextLocalKeyboard
     entitlements:
       path: SpeechToTextLocal/SpeechToTextLocal.entitlements
@@ -55,6 +60,14 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic
+        # bundle-models.sh reads ModelCache/ and writes into the app.
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        # The models inside the app: all (1.8 GB), small (no accurate models, 300 MB) or none.
+        STT_MODEL_SET: all
+    postBuildScripts:
+      - name: Bundle speech models
+        script: '"${SRCROOT}/scripts/bundle-models.sh"'
+        basedOnDependencyAnalysis: false
   # The keyboard: a mic button, ✓ / ✕ and a few keys. iOS keeps the microphone from keyboards, so it asks the app
   # (through the App Group, which needs Full Access) to record and transcribe.
   SpeechToTextLocalKeyboard:

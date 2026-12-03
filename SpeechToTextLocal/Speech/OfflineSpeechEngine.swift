@@ -1,4 +1,3 @@
-#if canImport(OfflineSpeech)
 import DictationKit
 import Foundation
 import OfflineSpeech
@@ -7,7 +6,6 @@ import OfflineSpeech
 /// it re-ports some of ThumbFree's text types, so it must not meet ThumbFreeCore in one file.
 final class OfflineSpeechEngine: SpeechEngine, @unchecked Sendable {
     let name = "Offline models"
-    let isStub = false
     private let engine = DictationEngine()
 
     var models: [SpeechModelInfo] { SpeechModelCatalog.all.compactMap(Self.info) }
@@ -46,12 +44,20 @@ final class OfflineSpeechEngine: SpeechEngine, @unchecked Sendable {
         }
     }
 
+    func warmUp() async {
+        await DictationEngine.warmUp()
+    }
+
+    var notices: String { OfflineSpeechNotices.text }
+
+    var versions: [String: String] { DictationEngine.engineVersions }
+
     private static func info(_ model: SpeechModel) -> SpeechModelInfo? {
         guard let language = SpeechLanguage(rawValue: model.language.rawValue),
               let tier = SpeechTier(rawValue: model.tier.rawValue) else { return nil }
         return SpeechModelInfo(
             id: model.id, label: model.label, language: language, tier: tier, approxBytes: model.approxBytes,
-            streamsWordByWord: model.streamsWordByWord)
+            streamsWordByWord: model.streamsWordByWord, recommendedMemoryGB: model.recommendedMemoryGB)
     }
 
     private static func spec(_ model: SpeechModelInfo) -> SpeechModel? {
@@ -59,10 +65,13 @@ final class OfflineSpeechEngine: SpeechEngine, @unchecked Sendable {
     }
 
     /// Formatting happens where the text is typed (the keyboard knows the text box), so the engine returns plain text.
+    /// The recorder ends phrases itself, so a stream is one phrase (or, for Hindi + English accurate, only a preview).
     private static func options(_ options: EngineOptions) -> TranscriptionOptions {
-        TranscriptionOptions(
+        var result = TranscriptionOptions(
             vocabulary: options.vocabulary, smartFormatting: false, allowGPU: options.allowGPU,
             maxSeconds: options.maxSeconds)
+        result.liveTyping = false
+        return result
     }
 
     private static func mapped(_ error: Error) -> Error {
@@ -95,4 +104,3 @@ private final class StreamAdapter: SpeechStreaming, @unchecked Sendable {
         stream.cancel()
     }
 }
-#endif

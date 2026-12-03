@@ -218,6 +218,25 @@ final class SettingsStoreTests: XCTestCase {
     }
 }
 
+final class SpeechModelInfoTests: XCTestCase {
+    func testTheAccurateModelsWarnOnAnIPhoneWithLessMemory() throws {
+        let catalog = SpeechModelInfo.placeholderCatalog
+        let hinglish = try XCTUnwrap(catalog.first { $0.language == .hindiEnglish && $0.tier == .accurate })
+        let english = try XCTUnwrap(catalog.first { $0.language == .english && $0.tier == .accurate })
+        let fast = try XCTUnwrap(catalog.first { $0.language == .english && $0.tier == .fast })
+
+        // An "8 GB" iPhone reports a little under 8 billion bytes; a "6 GB" one a little under 6.
+        XCTAssertNil(hinglish.memoryWarning(physicalMemory: 7_980_000_000))
+        XCTAssertEqual(
+            hinglish.memoryWarning(physicalMemory: 5_920_000_000), "Needs 8 GB+ memory; this iPhone has 6 GB.")
+        XCTAssertNil(english.memoryWarning(physicalMemory: 5_920_000_000))
+        XCTAssertNil(fast.memoryWarning(physicalMemory: 3_900_000_000))
+
+        XCTAssertTrue(hinglish.readsOnceAtTheEnd)
+        XCTAssertFalse(english.readsOnceAtTheEnd)
+    }
+}
+
 final class FlowURLTests: XCTestCase {
     func testRoutes() {
         XCTAssertEqual(FlowURL.route(FlowURL.startSession), .startSession)
