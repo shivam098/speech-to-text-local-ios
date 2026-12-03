@@ -30,8 +30,10 @@ public enum KeyboardFlowState: Equatable, Sendable {
 }
 
 public enum KeyboardFlowEvent: Equatable, Sendable {
-    /// The keyboard was shown in a text box (`hostID`: its document identifier).
-    case appeared(hasFullAccess: Bool, hostID: String?, now: Date)
+    /// The keyboard was shown in a text box (`hostID`: its document identifier), or the text box changed, with the
+    /// snapshot as just read. The text box is known before the snapshot is looked at, so a dictation that finished
+    /// while the keyboard was away is never typed into the next text box.
+    case appeared(hasFullAccess: Bool, hostID: String?, snapshot: FlowSnapshot?, now: Date)
     /// The snapshot as just read (after a signal or the poll); nil when there's none.
     case snapshot(FlowSnapshot?, now: Date)
     case micTapped(language: SpeechLanguage, now: Date)
@@ -78,12 +80,15 @@ public struct KeyboardFlowMachine: Sendable {
 
     public mutating func handle(_ event: KeyboardFlowEvent) -> [KeyboardFlowEffect] {
         switch event {
-        case .appeared(let hasFullAccess, let host, let now):
+        case .appeared(let hasFullAccess, let host, let snap, let now):
             hostID = host
             guard hasFullAccess else {
                 state = .needsFullAccess
+                snapshot = nil
                 return []
             }
+
+            snapshot = snap
 
             if state.isDictating {
                 return refresh(now: now)

@@ -28,8 +28,8 @@ final class KeyboardFlowMachineTests: XCTestCase {
     /// A keyboard shown in text box "doc" with a ready session.
     private func readyKeyboard(heartbeat: TimeInterval = 0) -> KeyboardFlowMachine {
         var k = KeyboardFlowMachine(now: at(heartbeat))
-        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: heartbeat), now: at(heartbeat)))
-        _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: at(heartbeat)))
+        _ = k.handle(.appeared(
+            hasFullAccess: true, hostID: "doc", snapshot: snapshot(.ready, heartbeat: heartbeat), now: at(heartbeat)))
         return k
     }
 
@@ -42,22 +42,22 @@ final class KeyboardFlowMachineTests: XCTestCase {
 
     func testWithoutFullAccessItOnlyExplains() {
         var k = KeyboardFlowMachine(now: t0)
-        XCTAssertEqual(k.handle(.appeared(hasFullAccess: false, hostID: "doc", now: t0)), [])
+        XCTAssertEqual(k.handle(.appeared(hasFullAccess: false, hostID: "doc", snapshot: nil, now: t0)), [])
         XCTAssertEqual(k.state, .needsFullAccess)
         XCTAssertEqual(k.handle(.snapshot(snapshot(.ready), now: t0)), [])
         XCTAssertEqual(k.handle(.micTapped(language: .english, now: t0)), [])
         XCTAssertEqual(k.state, .needsFullAccess)
 
         // Full Access turned on: shown again, it finds the session.
-        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 1), now: at(1)))
-        XCTAssertEqual(k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: at(1))), [])
+        XCTAssertEqual(
+            k.handle(.appeared(hasFullAccess: true, hostID: "doc", snapshot: snapshot(.ready, heartbeat: 1), now: at(1))),
+            [])
         XCTAssertEqual(k.state, .ready)
     }
 
     func testNoSessionOffersToStartOneInTheApp() {
         var k = KeyboardFlowMachine(now: t0)
-        _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: t0))
-        _ = k.handle(.snapshot(snapshot(.off), now: t0))
+        _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", snapshot: snapshot(.off), now: t0))
         XCTAssertEqual(k.state, .noSession)
         XCTAssertEqual(k.handle(.micTapped(language: .english, now: t0)), [.openApp(FlowURL.startSession)])
         XCTAssertEqual(k.handle(.startSessionTapped), [.openApp(FlowURL.startSession)])
@@ -66,7 +66,8 @@ final class KeyboardFlowMachineTests: XCTestCase {
     func testAKilledAppIsFoundByItsOldHeartbeat() {
         var k = KeyboardFlowMachine(now: t0)
         // Shown long after the app's last heartbeat: it asks the app, and the app doesn't answer.
-        let effects = k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: at(30)))
+        let effects = k.handle(.appeared(
+            hasFullAccess: true, hostID: "doc", snapshot: snapshot(.ready, heartbeat: 0), now: at(30)))
         XCTAssertEqual(sent(effects).map(\.kind), [.ping])
         XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 0), now: at(30))), [])
         XCTAssertEqual(k.state, .checking(since: at(30)))
@@ -137,7 +138,9 @@ final class KeyboardFlowMachineTests: XCTestCase {
 
         // The person switched apps while speaking; the keyboard is shown in another app's text box.
         XCTAssertEqual(
-            k.handle(.appeared(hasFullAccess: true, hostID: "other-app", now: at(5))),
+            k.handle(.appeared(
+                hasFullAccess: true, hostID: "other-app",
+                snapshot: snapshot(.listening, heartbeat: 5, dictation: progress), now: at(5))),
             [.progress(progress, own: false)], "phrases aren't typed into the other text box")
         XCTAssertEqual(
             k.handle(.snapshot(snapshot(.listening, heartbeat: 5, dictation: progress), now: at(5))), [],
@@ -150,6 +153,31 @@ final class KeyboardFlowMachineTests: XCTestCase {
             [.deliver(result, insert: false)])
     }
 
+    /// The keyboard was closed while its dictation finished, and shown again in another text box: the text box is
+    /// known before the result is looked at, so it's kept for History, not typed there.
+    func testAResultThatArrivedWhileAwayIsNotTypedIntoTheNextTextBox() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        _ = k.handle(.doneTapped(now: at(2)))
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["hi."], text: "Hi.", hostID: "doc", finishedAt: at(3))
+        XCTAssertEqual(
+            k.handle(.appeared(
+                hasFullAccess: true, hostID: "next-field", snapshot: snapshot(.ready, heartbeat: 3, result: result),
+                now: at(4))),
+            [.deliver(result, insert: false)])
+
+        // Back in its own text box, the next one is typed.
+        let next = try startDictation(&k, at: 5)
+        let nextResult = DictationResult(
+            requestID: next, outcome: .text, phrases: ["yes."], text: "Yes.", hostID: "next-field", finishedAt: at(6))
+        XCTAssertEqual(
+            k.handle(.appeared(
+                hasFullAccess: true, hostID: "next-field", snapshot: snapshot(.ready, heartbeat: 6, result: nextResult),
+                now: at(6))),
+            [.deliver(nextResult, insert: true)])
+    }
+
     func testANewKeyboardTakesOverADictationButNeverTypesIt() throws {
         let id = UUID()
         let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: t0)
@@ -157,7 +185,11 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(
             k.handle(.snapshot(snapshot(.listening, heartbeat: 2, dictation: progress), now: at(2))),
             [.progress(progress, own: false)])
-        XCTAssertEqual(k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: at(2))), [])
+        XCTAssertEqual(
+            k.handle(.appeared(
+                hasFullAccess: true, hostID: "doc", snapshot: snapshot(.listening, heartbeat: 2, dictation: progress),
+                now: at(2))),
+            [])
         XCTAssertEqual(k.state, .listening(requestID: id))
 
         // Its ✓ works.

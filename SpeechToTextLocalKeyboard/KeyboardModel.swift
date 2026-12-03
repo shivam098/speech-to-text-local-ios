@@ -36,6 +36,8 @@ final class KeyboardModel: ObservableObject {
     private var observation: DarwinNotifier.Observation?
     private var poll: Timer?
     private weak var controller: KeyboardViewController?
+    /// The keyboard is on screen (between `attach` and `detach`): only then is anything typed.
+    private var isAttached = false
     private var typing: (requestID: UUID, live: LiveTyping)?
     private var lastInsert: String?
     private var handled: Set<UUID> = []
@@ -64,6 +66,7 @@ final class KeyboardModel: ObservableObject {
 
     func attach(_ controller: KeyboardViewController) {
         self.controller = controller
+        isAttached = true
         refreshKeys()
         let full = controller.hasFullAccess
         if full {
@@ -81,13 +84,15 @@ final class KeyboardModel: ObservableObject {
             }
         }
 
+        // The text box first, then the snapshot: a dictation that finished while the keyboard was away isn't typed
+        // into this text box unless it was started here.
         snapshot = full ? mailbox.readSnapshot() : nil
-        run(machine.handle(.snapshot(snapshot, now: Date())))
-        run(machine.handle(.appeared(hasFullAccess: full, hostID: controller.hostID, now: Date())))
+        run(machine.handle(.appeared(hasFullAccess: full, hostID: controller.hostID, snapshot: snapshot, now: Date())))
     }
 
     func detach(_ controller: KeyboardViewController) {
         guard self.controller === controller else { return }
+        isAttached = false
         poll?.invalidate()
         poll = nil
         observation?.cancel()
@@ -100,7 +105,10 @@ final class KeyboardModel: ObservableObject {
         guard self.controller === controller else { return }
         refreshKeys()
         if controller.hostID != machine.hostID {
-            run(machine.handle(.appeared(hasFullAccess: controller.hasFullAccess, hostID: controller.hostID, now: Date())))
+            let full = controller.hasFullAccess
+            snapshot = full ? mailbox.readSnapshot() : nil
+            run(machine.handle(
+                .appeared(hasFullAccess: full, hostID: controller.hostID, snapshot: snapshot, now: Date())))
         }
     }
 
@@ -342,10 +350,16 @@ final class KeyboardModel: ObservableObject {
         }
     }
 
+    /// Text may be typed for a dictation started in `hostID`: the keyboard is on screen, in that text box.
+    private func canType(into hostID: String?) -> Bool {
+        guard isAttached, let hostID, let controller else { return false }
+        return controller.hostID == hostID
+    }
+
     private func show(_ progress: DictationProgress, own: Bool) {
         level = progress.level
         startedAt = progress.startedAt
-        if own, let typing, typing.requestID == progress.requestID, let proxy {
+        if own, canType(into: progress.hostID), let typing, typing.requestID == progress.requestID, let proxy {
             let step = typing.live.update(progress.phrases, progress.partial)
             if !step.type.isEmpty {
                 proxy.insertText(step.type)
@@ -365,7 +379,7 @@ final class KeyboardModel: ObservableObject {
             syncUndo()
         }
 
-        guard insert, let proxy else {
+        guard insert, canType(into: result.hostID), let proxy else {
             pendingInsert = result
             send(.ack(result.requestID, .savedToHistory))
             return
