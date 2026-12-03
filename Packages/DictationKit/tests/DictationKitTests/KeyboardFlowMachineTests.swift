@@ -385,8 +385,10 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(sent(k.handle(.tick(now: at(14)))).map(\.kind), [.cancel])
         _ = k.handle(.snapshot(nil, now: at(15)))
         XCTAssertEqual(k.handle(.tick(now: at(16))), [], "not sent to an app it can't see")
-        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 17, receipts: [FlowReceipt(.cancel, id)]), now: at(17)))
-        XCTAssertEqual(k.handle(.tick(now: at(20))), [], "read: no more cancels")
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 17), now: at(17)))
+        XCTAssertEqual(sent(k.handle(.tick(now: at(17)))).map(\.kind), [.cancel], "the unreadable snapshot settled it")
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 18, receipts: [FlowReceipt(.cancel, id)]), now: at(18)))
+        XCTAssertEqual(k.handle(.tick(now: at(21))), [], "read: no more cancels")
     }
 
     /// ✓ tapped before the app read the start: a snapshot older than the start (it doesn't show the dictation yet)
