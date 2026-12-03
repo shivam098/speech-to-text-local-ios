@@ -86,7 +86,7 @@ final class FlowE2ETests: XCTestCase {
         screenshot("08-keyboard-listening-hindi")
         contacts.buttons["kb.done"].tap()
 
-        let typed = try waitForText(in: field, matching: expectation("E2E_EXPECT_HI", default: "yeh|stub"))
+        let typed = try waitForText(in: field, matching: expectation("E2E_EXPECT_HI", default: "meeting|request|namaste"))
         print("E2E typed (Hindi + English): \(typed)")
         screenshot("09-keyboard-typed-hindi-english")
         setLanguage("English", in: contacts)
@@ -208,9 +208,7 @@ final class FlowE2ETests: XCTestCase {
         openTab("Dictate")
         let text = app.textViews["pad.text"]
         XCTAssertTrue(text.waitForExistence(timeout: 10))
-        if !typed(text).isEmpty, app.buttons["Clear"].exists, app.buttons["Clear"].isEnabled {
-            app.buttons["Clear"].tap()
-        }
+        clearPad(text)
 
         app.buttons["pad.mic"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["pad.preview"].waitForExistence(timeout: 10), "the pad didn't start")
@@ -221,6 +219,186 @@ final class FlowE2ETests: XCTestCase {
         print("E2E pad: \(typedText)")
         XCTAssertTrue(app.descendants(matching: .any)["pad.preview"].waitForNonExistence(timeout: 10))
         screenshot("18-dictation-pad")
+    }
+
+    /// The App Shortcuts, run from the Shortcuts app as the Action button runs them: "Start dictation session",
+    /// "Dictate to clipboard" and "End dictation session". iOS runs an app's shortcuts only when the app is signed by a
+    /// team: a simulator build signed to run locally gets "Unable to run App Shortcut" (linkd: "Couldn't find
+    /// AppShortcutsProvider"), so then the test checks the three are listed and is skipped there.
+    func test9AppShortcuts() throws {
+        launchApp(audio: env["E2E_AUDIO_EN"])
+        app.terminate()
+
+        let shortcuts = XCUIApplication(bundleIdentifier: "com.apple.shortcuts")
+        shortcuts.launch()
+        let start = shortcut("Start dictation session", in: shortcuts)
+        if !start.waitForExistence(timeout: 10) {
+            // Shortcuts opens where it was left; the apps' shortcuts are under All Shortcuts.
+            shortcuts.tabBars.buttons["Library"].tap()
+            shortcuts.staticTexts["All Shortcuts"].firstMatch.tap()
+        }
+
+        XCTAssertTrue(start.waitForExistence(timeout: 10), "the app's shortcuts aren't in Shortcuts")
+        XCTAssertTrue(shortcut("Dictate to clipboard", in: shortcuts).exists)
+        XCTAssertTrue(shortcut("End dictation session", in: shortcuts).exists)
+        screenshot("19-shortcuts-app")
+        start.tap()
+        let refused = shortcuts.alerts["Unable to run App Shortcut"]
+        if refused.waitForExistence(timeout: 5) {
+            screenshot("19b-shortcut-refused-unsigned-build")
+            refused.buttons.firstMatch.tap()
+            throw XCTSkip("Listed, but iOS runs no App Shortcut of an app not signed by a team. Run them on a device.")
+        }
+
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15), "Start dictation session didn't open the app")
+        XCTAssertTrue(waitForStatus("Session on"), "Start dictation session didn't start a session")
+        screenshot("20-session-started-by-shortcut")
+
+        shortcuts.activate()
+        let clipboard = shortcut("Dictate to clipboard", in: shortcuts)
+        XCTAssertTrue(clipboard.waitForExistence(timeout: 10))
+        clipboard.tap()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15), "Dictate to clipboard didn't open the app")
+        let text = app.staticTexts["clipboard.text"]
+        XCTAssertTrue(text.waitForExistence(timeout: 40), "no clipboard result")
+        print("E2E shortcut clipboard: \(text.label)")
+        XCTAssertTrue(matches(text.label, expectation("E2E_EXPECT_EN", default: "testing|flow")))
+        app.buttons["clipboard.done"].tap()
+
+        shortcuts.activate()
+        let end = shortcut("End dictation session", in: shortcuts)
+        XCTAssertTrue(end.waitForExistence(timeout: 10))
+        end.tap()
+        sleep(3)
+        screenshot("21-shortcut-ended-session")
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        XCTAssertTrue(waitForStatus("Session off"), "End dictation session didn't end the session")
+    }
+
+    /// A shortcut's tile in the Shortcuts app: its icon is the button that runs it (the title under it isn't).
+    private func shortcut(_ title: String, in shortcuts: XCUIApplication) -> XCUIElement {
+        shortcuts.otherElements[title].buttons.firstMatch
+    }
+
+    // MARK: Every model
+
+    func testModel1EnglishFast() throws {
+        try dictate(with: .englishFast)
+    }
+
+    func testModel2EnglishLive() throws {
+        try dictate(with: .englishLive)
+    }
+
+    func testModel3EnglishAccurate() throws {
+        try dictate(with: .englishAccurate)
+    }
+
+    func testModel4HindiEnglishFast() throws {
+        try dictate(with: .hindiEnglishFast)
+    }
+
+    func testModel5HindiEnglishAccurate() throws {
+        try dictate(with: .hindiEnglishAccurate)
+    }
+
+    /// A model of the real engines, as the model picker lists it.
+    private struct ModelCase {
+        let language: String
+        /// `models.<id>` in the picker.
+        let id: String
+        /// What the keyboard shows once the app has it loaded.
+        let label: String
+        let english: Bool
+        /// For the text, after the dictation is stopped.
+        let timeout: TimeInterval
+
+        static let englishFast = ModelCase(
+            language: "English", id: "english.fast", label: "English", english: true, timeout: 60)
+        static let englishLive = ModelCase(
+            language: "English", id: "english.live", label: "English, live (types as you speak)", english: true,
+            timeout: 60)
+        static let englishAccurate = ModelCase(
+            language: "English", id: "english.accurate", label: "English, accurate (slower; needs 6 GB+ memory)",
+            english: true, timeout: 120)
+        static let hindiEnglishFast = ModelCase(
+            language: "Hindi + English", id: "hindiEnglish.fast", label: "Hindi + English (typed in Roman letters)",
+            english: false, timeout: 120)
+        // On the CPU, several seconds per second of speech.
+        static let hindiEnglishAccurate = ModelCase(
+            language: "Hindi + English", id: "hindiEnglish.accurate",
+            label: "Hindi + English, accurate (much slower; needs 8 GB+ memory)", english: false, timeout: 600)
+    }
+
+    /// Picks the model, dictates in the app's pad (the app on screen), then with the keyboard in Contacts (a flow
+    /// session, the app in the background: CPU only).
+    private func dictate(with model: ModelCase) throws {
+        let expected = model.english
+            ? expectation("E2E_EXPECT_EN", default: "testing|flow")
+            : expectation("E2E_EXPECT_HI", default: "meeting|request|namaste")
+        let name = model.id.replacingOccurrences(of: ".", with: "-")
+        launchApp(audio: env[model.english ? "E2E_AUDIO_EN" : "E2E_AUDIO_HI"])
+        addTeardownBlock { [self] in
+            // Back to the fast models and English, as a new install has them.
+            launchApp()
+            pickModel(.hindiEnglishFast)
+            pickModel(.englishFast)
+        }
+
+        pickModel(model, screenshot: "model-\(name)-picker")
+
+        openTab("Dictate")
+        let pad = app.textViews["pad.text"]
+        XCTAssertTrue(pad.waitForExistence(timeout: 10))
+        clearPad(pad)
+        XCTAssertEqual(app.buttons["pad.language"].label, "Language: \(model.language)")
+        app.buttons["pad.mic"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["pad.preview"].waitForExistence(timeout: 30), "the pad didn't start")
+        waitForSpeechToEnd(seconds: 7)
+        app.buttons["pad.mic"].tap()
+        var stopped = Date()
+        let inApp = try waitForText(in: pad, matching: expected, timeout: model.timeout)
+        print("E2E \(model.id) in the app (\(Int(Date().timeIntervalSince(stopped))) s after stopping): \(inApp)")
+        screenshot("model-\(name)-pad")
+
+        startSession()
+        let field = newContactField()
+        switchToOurKeyboard(in: contacts)
+        setLanguage(model.language, in: contacts)
+        let status = contacts.descendants(matching: .any)["kb.status"]
+        XCTAssertTrue(waitUntil(timeout: 180) { status.label == model.label }, "the keyboard shows \"\(status.label)\"")
+        contacts.buttons["kb.mic"].tap()
+        XCTAssertTrue(contacts.descendants(matching: .any)["kb.timer"].waitForExistence(timeout: 30), "the keyboard didn't start listening")
+        waitForSpeechToEnd(seconds: 7)
+        contacts.buttons["kb.done"].tap()
+        stopped = Date()
+        let typed = try waitForText(in: field, matching: expected, timeout: model.timeout)
+        print("E2E \(model.id) keyboard (\(Int(Date().timeIntervalSince(stopped))) s after ✓): \(typed)")
+        screenshot("model-\(name)-keyboard")
+    }
+
+    private func pickModel(_ model: ModelCase, screenshot name: String? = nil) {
+        openModelPicker()
+        let language = app.segmentedControls.buttons[model.language]
+        XCTAssertTrue(language.waitForExistence(timeout: 5))
+        language.tap()
+        let row = app.buttons["models.\(model.id)"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { row.isSelected }, "\(model.id) wasn't picked")
+        if let name {
+            screenshot(name)
+        }
+
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+    }
+
+    private func clearPad(_ pad: XCUIElement) {
+        let clear = app.buttons["Clear"]
+        if !typed(pad).isEmpty, clear.exists, clear.isEnabled {
+            clear.tap()
+        }
     }
 
     // MARK: The app
@@ -399,8 +577,13 @@ final class FlowE2ETests: XCTestCase {
         return value.isEmpty ? fallback : value
     }
 
+    /// `|` between alternatives, `&` between words that must all be there: "pull request&commit|testing".
     private func matches(_ text: String, _ alternatives: String) -> Bool {
-        alternatives.split(separator: "|").contains { text.localizedCaseInsensitiveContains($0) }
+        alternatives.split(separator: "|").contains { alternative in
+            alternative.split(separator: "&").allSatisfy {
+                text.localizedCaseInsensitiveContains($0.trimmingCharacters(in: .whitespaces))
+            }
+        }
     }
 
     private func fieldText(_ field: XCUIElement) -> String {

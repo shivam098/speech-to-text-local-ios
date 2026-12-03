@@ -2,16 +2,17 @@
 # The end-to-end check on a simulator: adds the keyboard in Settings (with Full Access), starts a flow session in the
 # app, dictates with the keyboard into Contacts (English, then Hindi + English), checks a dictation finished in another
 # app goes to History, that the keyboard starts a session when the app is gone, Dictate to clipboard, the keyboard's
-# ✕, undo, History and keys, and the in-app dictation pad.
+# ✕, undo, History and keys, the in-app dictation pad and the App Shortcuts. Then each of the five models
+# (testModel1…5) in the pad and with the keyboard.
 #
 # The DEBUG app plays sound files made here with `say` instead of the microphone, so every run hears the same speech.
 #
-#   scripts/e2e-simulator.sh                                   # all of it
-#   scripts/e2e-simulator.sh FlowE2ETests/test2DictateInAnotherApp
+#   scripts/e2e-simulator.sh                                   # all of it (about 20 minutes)
+#   scripts/e2e-simulator.sh FlowE2ETests/test2DictateInAnotherApp FlowE2ETests/testModel1EnglishFast
 #
 # SIMULATOR (default "iPhone 17 Pro dictation", made if missing), DERIVED (.build/dictation-dd) and SHOTS
-# (.build/e2e-screenshots) can be set. E2E_EXPECT_EN / E2E_EXPECT_HI: words the typed text must contain
-# ("|" between alternatives); the defaults fit both the stub engine and the real models.
+# (.build/e2e-screenshots) can be set. E2E_EXPECT_EN / E2E_EXPECT_HI: words the typed text must contain ("|" between
+# alternatives, "&" between words that must all be there).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,7 +20,10 @@ SIMULATOR="${SIMULATOR:-iPhone 17 Pro dictation}"
 DERIVED="${DERIVED:-.build/dictation-dd}"
 SHOTS="${SHOTS:-.build/e2e-screenshots}"
 AUDIO="$PWD/.build/test-audio"
-ONLY="${1:-}"
+ONLY=()
+for test in "$@"; do
+    ONLY+=("-only-testing:SpeechToTextLocalUITests/$test")
+done
 
 mkdir -p "$AUDIO" "$SHOTS"
 SHOTS="$(cd "$SHOTS" && pwd)"
@@ -60,13 +64,13 @@ xcrun simctl privacy "$UDID" grant microphone com.speechtotextlocal.app
 export TEST_RUNNER_E2E_AUDIO_EN="$AUDIO/english.wav"
 export TEST_RUNNER_E2E_AUDIO_HI="$AUDIO/hindi-english.wav"
 export TEST_RUNNER_E2E_EXPECT_EN="${E2E_EXPECT_EN:-testing|flow}"
-export TEST_RUNNER_E2E_EXPECT_HI="${E2E_EXPECT_HI:-meeting|request|namaste|नमस्ते|yeh stub}"
+export TEST_RUNNER_E2E_EXPECT_HI="${E2E_EXPECT_HI:-meeting|request|namaste|नमस्ते}"
 export TEST_RUNNER_E2E_SCREENSHOTS="$SHOTS"
 
 LOG="$DERIVED/e2e.log"
 STATUS=0
 xcodebuild test-without-building -scheme SpeechToTextLocalE2E -destination "id=$UDID" -derivedDataPath "$DERIVED" \
-    ${ONLY:+-only-testing:SpeechToTextLocalUITests/$ONLY} >"$LOG" 2>&1 || STATUS=$?
+    ${ONLY[@]+"${ONLY[@]}"} >"$LOG" 2>&1 || STATUS=$?
 grep -E "Test Case|error:|E2E |\*\* TEST" "$LOG" || true
 echo "Screenshots: $SHOTS (full log: $LOG)"
 exit $STATUS
