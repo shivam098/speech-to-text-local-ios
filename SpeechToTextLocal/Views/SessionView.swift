@@ -293,9 +293,9 @@ struct SessionCard: View {
             if let note = flow.lastDelivery, phase != .listening, phase != .transcribing {
                 Text(note.delivery == .inserted
                     ? "Last dictation was typed into your app."
-                    : note.delivery == .savedToHistory
-                    ? "Last dictation was kept in History: the keyboard was in another app or text box."
-                    : "Last dictation was thrown away.")
+                    : note.delivery == .discarded
+                    ? "Last dictation was thrown away."
+                    : "Last dictation was left for you to insert from the keyboard.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("session.lastDelivery")

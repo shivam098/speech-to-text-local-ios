@@ -290,13 +290,11 @@ final class KeyboardModel: ObservableObject {
 
         let typing = DictationText.liveTyping(
             textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
-        var typed: TypedText?
-        type(typing.finish(result.phrases), noting: &typed)
-        lastInsert = typed?.isInvalidated == false ? typed : nil
-        settled(result.requestID, .inserted)
+        if finishInsertion(result, live: typing, previous: nil) {
+            haptic(.medium)
+        }
         sync()
         syncUndo()
-        haptic(.medium)
     }
 
     func dismissPending() {
@@ -440,20 +438,34 @@ final class KeyboardModel: ObservableObject {
             syncUndo()
         }
 
+        settledResults.formUnion(store.handledResults())
+        guard !settledResults.contains(result.requestID) else { return }
         guard insert, canType(into: result.hostID), let proxy else {
             // Kept for an "Insert" chip (`sync`), here or in the text box it was meant for.
-            send(.ack(result.requestID, .savedToHistory))
+            send(.ack(result.requestID, .awaitingInsertion))
             return
         }
 
         let own = typing?.requestID == result.requestID ? typing : nil
         let live = own?.live ?? DictationText.liveTyping(
             textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
-        var typed = own?.typed
+        if finishInsertion(result, live: live, previous: own?.typed) {
+            notifyHaptic(.success)
+        }
+    }
+
+    private func finishInsertion(_ result: DictationResult, live: LiveTyping, previous: TypedText?) -> Bool {
+        var typed = previous
         type(live.finish(result.phrases), noting: &typed)
         lastInsert = typed?.isInvalidated == false ? typed : nil
+        guard let typed, typed.insertionConfirmed, typed.typed == live.typed, !live.phrasesChanged else {
+            // The machine has already attempted automatic delivery. Only the user's Insert tap tries again.
+            notice = "Couldn't confirm insertion. Check the field before tapping Insert to retry."
+            send(.ack(result.requestID, .awaitingInsertion))
+            return false
+        }
         settled(result.requestID, .inserted)
-        notifyHaptic(.success)
+        return true
     }
 
     /// ✕: whatever this dictation typed while it was spoken is taken back.
@@ -475,7 +487,7 @@ final class KeyboardModel: ObservableObject {
     /// Types `text` at the cursor. `typed` notes it, and where it left the cursor, so it can be taken back; more typed
     /// into it must go where the last insert left the cursor, or none of it is.
     private func type(_ text: String, noting typed: inout TypedText?) {
-        guard !text.isEmpty, let controller else { return }
+        guard !text.isEmpty, typed?.insertionConfirmed != false, let controller else { return }
         let proxy = controller.textDocumentProxy
         // nil can mean either an empty field or a host that isn't reporting its text.
         let before = proxy.documentContextBeforeInput ?? (proxy.hasText ? nil : "")

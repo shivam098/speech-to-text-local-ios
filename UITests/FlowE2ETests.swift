@@ -274,6 +274,60 @@ final class FlowE2ETests: XCTestCase {
         XCTAssertFalse(offeredUndo, "undo was offered for text the text box refused")
     }
 
+    func testRefusedDictationStaysAvailableForAnExplicitRetryWithoutHistory() throws {
+        func setHistory(_ enabled: Bool) {
+            launchApp()
+            openTab("Settings")
+            let toggle = app.switches["settings.keepHistory"]
+            for _ in 0..<5 where !toggle.isHittable { app.swipeUp() }
+            XCTAssertTrue(toggle.isHittable)
+            if (toggle.value as? String == "1") != enabled {
+                toggle.coordinate(withNormalizedOffset: .init(dx: 0.9, dy: 0.5)).tap()
+            }
+            XCTAssertEqual(toggle.value as? String, enabled ? "1" : "0")
+        }
+
+        setHistory(false)
+        defer { setHistory(true) }
+        launchApp(audio: env["E2E_AUDIO_EN"], arguments: ["-E2EFullTextBox", "YES"])
+        app.open(URL(string: "speechtotextlocal://session/start")!)
+        let full = app.textFields["e2e.fullTextBox"]
+        XCTAssertTrue(full.waitForExistence(timeout: 10))
+        XCTAssertEqual(typed(full), "Keep Word.")
+        full.tap()
+        switchToOurKeyboard(in: app)
+        setLanguage("English", in: app)
+        app.buttons["kb.mic"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["kb.timer"].waitForExistence(timeout: 10))
+        waitForSpeechToEnd(seconds: 6)
+        app.buttons["kb.done"].tap()
+
+        let chip = app.buttons["kb.insertPending"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 30), "automatic refusal consumed the transcript")
+        let text = String(chip.label.dropFirst("Insert: ".count))
+        XCTAssertTrue(matches(text, expectation("E2E_EXPECT_EN", default: "testing|flow")), text)
+        let refusals = app.staticTexts["e2e.refusals"]
+        let count = try XCTUnwrap(Int(refusals.label))
+        XCTAssertGreaterThan(count, 0)
+        sleep(2)
+        XCTAssertEqual(Int(refusals.label), count, "polling retried automatically")
+        chip.tap()
+        XCTAssertTrue(waitUntil { Int(refusals.label) == count + 1 })
+        XCTAssertTrue(chip.exists, "manual refusal consumed the transcript")
+        XCTAssertEqual(typed(full), "Keep Word.")
+        XCTAssertFalse(app.buttons["kb.undo"].isEnabled)
+
+        let destination = app.textFields["e2e.retryField"]
+        destination.tap()
+        XCTAssertTrue(chip.waitForExistence(timeout: 5))
+        XCTAssertEqual(typed(destination), "", "switching fields must not retry automatically")
+        chip.tap()
+        XCTAssertTrue(waitUntil { self.typed(destination) == text && !chip.exists })
+        sleep(2)
+        XCTAssertEqual(typed(destination), text, "the retry inserted more than once")
+        XCTAssertFalse(chip.exists)
+    }
+
     /// The in-app dictation pad, which records without a session.
     func test8DictationPad() throws {
         launchApp(audio: env["E2E_AUDIO_EN"])

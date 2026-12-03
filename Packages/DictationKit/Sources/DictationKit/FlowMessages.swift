@@ -34,6 +34,8 @@ public struct FlowCommand: Codable, Equatable, Sendable {
         case inserted
         /// The keyboard came back in another app (or another text box): kept in History instead.
         case savedToHistory
+        /// No confirmed insertion: keep the original offer for an explicit tap, regardless of History.
+        case awaitingInsertion
         case discarded
     }
 

@@ -10,12 +10,18 @@ struct FullTextBoxView: View {
     static var isRequested: Bool { UserDefaults.standard.bool(forKey: "E2EFullTextBox") }
 
     private let text = "Keep " + (HistoryStore.shared.load().first?.text ?? "Word.")
+    @State private var refused = 0
+    @State private var received = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("A full text box").font(.headline)
-            FullTextBox(text: text)
+            FullTextBox(text: text, onRefusal: { refused += 1 })
                 .frame(height: 44)
+            Text("\(refused)").accessibilityIdentifier("e2e.refusals")
+            TextField("Retry here", text: $received)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("e2e.retryField")
             Spacer()
         }
         .padding()
@@ -24,6 +30,7 @@ struct FullTextBoxView: View {
 
 private struct FullTextBox: UIViewRepresentable {
     let text: String
+    let onRefusal: () -> Void
 
     func makeUIView(context: Context) -> UITextField {
         let field = EndOfTextField()
@@ -37,7 +44,7 @@ private struct FullTextBox: UIViewRepresentable {
     func updateUIView(_ field: UITextField, context: Context) {}
 
     func makeCoordinator() -> Limit {
-        Limit(count: text.count)
+        Limit(count: text.count, onRefusal: onRefusal)
     }
 
     // History can be wider than the field; the test tap must still land after the repeated words.
@@ -47,9 +54,11 @@ private struct FullTextBox: UIViewRepresentable {
 
     final class Limit: NSObject, UITextFieldDelegate {
         let count: Int
+        let onRefusal: () -> Void
 
-        init(count: Int) {
+        init(count: Int, onRefusal: @escaping () -> Void) {
             self.count = count
+            self.onRefusal = onRefusal
         }
 
         func textField(
@@ -57,7 +66,11 @@ private struct FullTextBox: UIViewRepresentable {
         ) -> Bool {
             let current = field.text ?? ""
             guard let range = Range(range, in: current) else { return false }
-            return current.replacingCharacters(in: range, with: string).count <= count
+            guard current.replacingCharacters(in: range, with: string).count <= count else {
+                onRefusal()
+                return false
+            }
+            return true
         }
     }
 }
