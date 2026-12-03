@@ -10,8 +10,8 @@ type as I speak, smart formatting, your words and History. Nothing you say leave
 iOS doesn't let keyboards use the microphone (not even with Full Access) and gives them very little memory, so, like
 every voice keyboard, the work is split:
 
-- **The app records and transcribes.** A *flow session* (started in the app, from the keyboard, the Action button
-  or Shortcuts) turns the microphone on and keeps the app running in the background with an active audio session
+- **The app records and transcribes.** A *flow session* (started in the app, from the keyboard, the Control Center
+  control, the Action button or Shortcuts) turns the microphone on and keeps the app running in the background with an active audio session
   (`UIBackgroundModes: audio`). Audio is kept only between the keyboard's mic and ✓ / ✕; everything else is dropped.
   The session ends after 5, 15 (default) or 60 minutes without a dictation, or when you end it. While it's on, iOS
   shows its orange microphone dot and the app shows "Mic on". Ending it turns the microphone off as soon as the
@@ -129,6 +129,19 @@ stand-in (`Tests/StubSpeechEngine.swift`).
   running, it reports only the request; it says the microphone is off only once it has seen it stop). For the Action
   button: Settings › Action Button › Shortcut › Speech To Text Local ›
   Start dictation session.
+- **The "Dictation session" control** (iOS 18+; Control Center, the Lock Screen or the Action button › Controls):
+  on turns the microphone on without opening the app, off ends the session. It shows what the app last checked, not
+  what was tapped: "Mic on" only while the session is on *and* the microphone is, "Paused" while a call or Siri has
+  it, and off once the app stopped renewing its status for 10 s (killed or suspended). It's an audio-recording
+  intent, so iOS requires a Live Activity while it records: the app shows the Live Activity *before* it turns the
+  microphone on, and if it can't (Live Activities turned off for the app), it doesn't start, or, if the microphone
+  was already on, it ends the session, and says why. The first time, with the microphone permission not yet asked,
+  the control opens the app to ask (iOS 26+; on iOS 18 open the app once first).
+- **The Live Activity** (Lock Screen and Dynamic Island) is on while a session is: the microphone as it is (Mic on,
+  Listening, Writing, Paused, Ending), how long, and **End**. It updates when that changes, and stays until the
+  microphone is off (it only goes when the session has ended and no dictation in the app still records). If the app
+  stops updating it, it shows "The session may have stopped" once the session would have timed out; the next launch
+  ends it.
 
 ## Set up on the iPhone
 
@@ -137,6 +150,9 @@ stand-in (`Tests/StubSpeechEngine.swift`).
    **Allow Full Access**: the keyboard needs it to reach the app through the App Group.
 3. Allow the microphone when the app asks.
 4. Start a session, open any app, hold the globe key, pick Speech To Text Local and tap the mic.
+5. Optional, iOS 18+: open Control Center, tap +, Add a Control, search "Speech To Text Local" and add **Dictation
+   session** (or put it on the Lock Screen, or on the Action button: Settings › Action Button › Controls). Keep Live
+   Activities on for the app (Settings › Speech To Text Local › Live Activities): the control needs them.
 
 ## Build
 
@@ -146,7 +162,7 @@ Needs Xcode 26 and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew inst
 scripts/fetch-engines.sh       # whisper.cpp and sherpa-onnx for iOS, into Packages/OfflineSpeech/Engines (gitignored)
 scripts/fetch-models.sh all    # the models, into ModelCache/ (gitignored): 1.8 GB
 xcodegen generate
-open SpeechToTextLocal.xcodeproj   # choose your Team for the app and the keyboard, then run on the iPhone
+open SpeechToTextLocal.xcodeproj   # choose your Team for the app, the keyboard and the widgets, then run on the iPhone
 
 # or, without signing:
 xcodebuild -scheme SpeechToTextLocal -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
@@ -156,8 +172,12 @@ A build phase (`scripts/bundle-models.sh`) copies the models from `ModelCache/` 
 `STT_MODEL_SET` in `project.yml` chooses them: `all` (the default), or `small` (300 MB, without the two accurate
 models) for quicker installs while developing.
 
-A free Personal Team works: the app and the keyboard use an App Group and the background audio mode, nothing that
-needs a paid account. That's two App IDs (app and keyboard); there's no widget extension.
+Signing needs a paid Apple Developer Program team. There are three App IDs (`com.speechtotextlocal.app`, `.keyboard`
+and `.widgets`, all in the App Group `group.com.speechtotextlocal.app`), and the app (only the app: the keyboard and
+the widgets never load a model) has the **Increased Memory Limit** capability
+(`com.apple.developer.kernel.increased-memory-limit`) for the accurate models, which its provisioning profile has to
+include. Xcode's automatic signing adds the App IDs and the capability; with a free Personal Team, remove that key
+from `project.yml` (and run `xcodegen generate`) to sign the rest.
 
 ## Tests
 
@@ -171,8 +191,9 @@ xcodebuild test -scheme SpeechToTextLocal -destination 'platform=iOS Simulator,n
 
 # End to end on a simulator (about 20 minutes): adds the keyboard with Full Access in Settings, starts a session,
 # dictates with the keyboard into Contacts (English, then Hindi + English), and checks History, the keyboard's
-# "Start session", Dictate to clipboard, ✕ / undo / keys, the dictation pad, the App Shortcuts and the
-# Acknowledgements. Then each of the five models, in the dictation pad and with the keyboard.
+# "Start session", Dictate to clipboard, ✕ / undo / keys, the dictation pad, the App Shortcuts, the Control Center
+# control and the Live Activity on the Lock Screen, and the Acknowledgements. Then each of the five models, in the
+# dictation pad and with the keyboard.
 E2E_EXPECT_EN="testing&pull request" scripts/e2e-simulator.sh
 scripts/e2e-simulator.sh FlowE2ETests/testModel4HindiEnglishFast   # or only some tests
 ```
@@ -194,6 +215,9 @@ Packages/DictationKit/      ThumbFreeCore (the Mac's ThumbFree code: formatter, 
 Packages/OfflineSpeech/     the speech engines and the model catalog (the app only)
 SpeechToTextLocal/          the app: Flow (the session), Audio, Speech (engines, recorder), Intents, Views
 SpeechToTextLocalKeyboard/  the keyboard extension
+SpeechToTextLocalWidgets/   the widget extension (iOS 18+): the "Dictation session" control and the Live Activity
+SpeechToTextLocalShared/    in the app and the widgets: the Live Activity's attributes and the control's intents (they
+                            run in the app)
 Tests/, UITests/            unit tests and the simulator end-to-end test
 scripts/                    fetch-engines.sh, fetch-models.sh and bundle-models.sh (the models); e2e-simulator.sh
                             (the end-to-end test)
@@ -208,8 +232,12 @@ project.yml                 XcodeGen spec (the source of truth)
 - Once the microphone is off (End session, or a GPU decode moved to the CPU as the app leaves the screen), iOS gives
   the app in the background about 30 s to finish. A longer decode (Hindi + English accurate on the CPU) carries on
   the next time the app runs.
-- There's no Control Center button or Live Activity: they need a widget extension, which costs another App ID on a
-  free team. Use the Action button or Shortcuts instead.
+- The control and the Live Activity need iOS 18 (on iOS 17 the app works without them). The control starts a session
+  only with Live Activities on for the app, and iOS may still refuse a Live Activity (too many on at once, say):
+  then the control says why and leaves the microphone off.
+- The end-to-end test runs the control and the Live Activity on a simulator, which has no Dynamic Island, real
+  microphone or Action button: a locked iPhone, the Dynamic Island, the Action button, the microphone indicator and
+  the memory limit can only be checked on a device.
 - iOS runs App Shortcuts (and so the Action button) only for an app signed with a team. A simulator build without
   one gets "Unable to run App Shortcut", so there the end-to-end test only checks they're listed.
 - The Hindi + English models haven't run on an iPhone's GPU yet (the Simulator has none they can use), and on the CPU
