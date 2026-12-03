@@ -48,7 +48,12 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// The text box this keyboard types into: a dictation's text is typed only into the box it was started in.
-    var hostID: String { textDocumentProxy.documentIdentifier.uuidString }
+    var hostID: String? {
+        // UIKit briefly returns nil while switching fields, despite the nonnull SDK annotation. Read the public
+        // Objective-C getter without forcing that nil through Swift's nonoptional UUID bridge.
+        let value = textDocumentProxy.perform(#selector(getter: UITextDocumentProxy.documentIdentifier))
+        return (value?.takeUnretainedValue() as? NSUUID)?.uuidString
+    }
 
     /// Opens the app (to start a flow session). Keyboards may not call `UIApplication.open` directly; the application
     /// object is found up the responder chain and asked by selector, as other voice keyboards do.

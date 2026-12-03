@@ -313,16 +313,20 @@ final class FlowE2ETests: XCTestCase {
         XCTAssertEqual(Int(refusals.label), count, "polling retried automatically")
         chip.tap()
         XCTAssertTrue(waitUntil { Int(refusals.label) == count + 1 })
-        XCTAssertTrue(chip.exists, "manual refusal consumed the transcript")
+        XCTAssertTrue(chip.waitForExistence(timeout: 5), "manual refusal consumed the transcript")
         XCTAssertEqual(typed(full), "Keep Word.")
         XCTAssertFalse(app.buttons["kb.undo"].isEnabled)
+        let delivery = app.staticTexts["session.lastDelivery"]
+        XCTAssertTrue(waitUntil { delivery.label.contains("left for you to insert") }, delivery.label)
 
         let destination = app.textFields["e2e.retryField"]
         destination.tap()
+        switchToOurKeyboard(in: app)
         XCTAssertTrue(chip.waitForExistence(timeout: 5))
         XCTAssertEqual(typed(destination), "", "switching fields must not retry automatically")
         chip.tap()
-        XCTAssertTrue(waitUntil { self.typed(destination) == text && !chip.exists })
+        XCTAssertTrue(waitUntil { self.typed(destination) == text && !chip.exists }, "Expected \(text); got \(typed(destination))")
+        XCTAssertTrue(waitUntil { delivery.label.contains("typed into your app") }, delivery.label)
         sleep(2)
         XCTAssertEqual(typed(destination), text, "the retry inserted more than once")
         XCTAssertFalse(chip.exists)
