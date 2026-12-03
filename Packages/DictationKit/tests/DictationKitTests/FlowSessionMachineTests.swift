@@ -344,6 +344,39 @@ final class FlowSessionMachineTests: XCTestCase {
         XCTAssertEqual(m.snapshot.results, [])
     }
 
+    /// The app started again: the keyboard results its last snapshot had come back, except those a keyboard typed or
+    /// dismissed meanwhile and those too old to offer (at most `maxKeptResults`); the session and its dictation don't.
+    func testStartingAgainRestoresOnlyTheResultsStillOffered() {
+        func result(_ text: String, finished seconds: TimeInterval) -> DictationResult {
+            DictationResult(
+                requestID: UUID(), outcome: .text, phrases: [text], text: text, hostID: "d", finishedAt: at(seconds))
+        }
+
+        let old = result("Old.", finished: 0)
+        let typed = result("Typed.", finished: 50)
+        let offered = (0..<11).map { result("Offered \($0).", finished: 100 + Double($0)) }
+        let previous = FlowSnapshot(
+            sessionID: UUID(), phase: .listening, heartbeat: at(110), language: .hindiEnglish,
+            dictation: DictationProgress(requestID: UUID(), hostID: "d", language: .hindiEnglish, startedAt: at(105)),
+            results: [old, typed] + offered)
+
+        var m = FlowSessionMachine(language: .english, now: at(130))
+        m.restoreResults(from: previous, settled: [typed.requestID], now: at(130))
+        XCTAssertEqual(m.snapshot.results, Array(offered.suffix(FlowSessionMachine.maxKeptResults)))
+        XCTAssertEqual(m.phase, .off)
+        XCTAssertNil(m.snapshot.dictation)
+        XCTAssertNil(m.lastResult)
+        XCTAssertEqual(m.language, .english, "the settings say which language")
+
+        // Still dropped once too old.
+        _ = m.handle(.tick(now: at(105 + FlowTiming.offerTimeout)))
+        XCTAssertEqual(m.snapshot.results, Array(offered.suffix(5)))
+
+        var unread = FlowSessionMachine(language: .english, now: at(130))
+        unread.restoreResults(from: nil, settled: [], now: at(130))
+        XCTAssertEqual(unread.snapshot.results, [])
+    }
+
     func testAPausedSessionKeepsWhatWasSaidAndTakesNoDictationUntilItResumes() {
         var m = readyMachine()
         let id = UUID()

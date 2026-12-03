@@ -103,10 +103,12 @@ final class FlowController: ObservableObject {
         self.settingsStore = settingsStore
         history = HistoryStore(url: paths.history)
         mailbox = FlowMailbox(paths: paths)
+        var restoresResults = true
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "ResetState") {
             settingsStore.reset()
             HistoryStore(url: paths.history).clear()
+            restoresResults = false
         }
 
         if let file = UserDefaults.standard.string(forKey: "DebugAudioFile") {
@@ -122,6 +124,11 @@ final class FlowController: ObservableObject {
         machine = FlowSessionMachine(
             language: settings.language, engineName: engine.name, idleTimeout: settings.sessionIdleSeconds,
             maxDictation: settings.maxDictation, now: Date())
+        // Restore only the outstanding keyboard results before publishing the new, off-session snapshot.
+        if restoresResults {
+            machine.restoreResults(from: mailbox.readSnapshot(), settled: settingsStore.handledResults(), now: Date())
+        }
+
         state = machine.snapshot
         micPermission = AVAudioApplication.shared.recordPermission
         audio.tap.onLevel = { [weak self] level in

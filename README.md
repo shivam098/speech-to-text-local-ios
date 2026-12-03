@@ -37,8 +37,9 @@ every voice keyboard, the work is split:
   there: it's kept in History, and for 2 minutes the keyboard offers "Insert: …" (even with History off). Each
   dictation's result is kept separately, by request ID: the newest one not yet typed or dismissed is offered, and
   once it is, the one before it (a newer result never strands an older one). Once typed or dismissed, no keyboard
-  offers it again, even after iOS restarts the keyboard, and tapping "Insert" checks the offer again (still there,
-  not too old) before typing it.
+  offers it again, even after iOS restarts the keyboard. Relaunching the app preserves outstanding offers for the
+  rest of their original two minutes without restarting the microphone. Tapping "Insert" checks the offer again
+  (still there, not too old) before typing it.
 - **Dictating in the app?** While the dictation pad or "Dictate to clipboard" is listening, the keyboard shows
   "Dictating in the app…" and can't stop, cancel or type that dictation.
 

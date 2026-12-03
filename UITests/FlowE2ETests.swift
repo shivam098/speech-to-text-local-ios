@@ -114,6 +114,15 @@ final class FlowE2ETests: XCTestCase {
         screenshot("10-keyboard-other-app-history")
         XCTAssertFalse(fieldText(address).localizedCaseInsensitiveContains("testing"))
 
+        // Relaunch the app while the result is still on offer. Its first (off-session) snapshot must not erase it.
+        launchApp()
+        safari.activate()
+        if !safari.descendants(matching: .any)["kb.status"].waitForExistence(timeout: 4) {
+            address.tap()
+            switchToOurKeyboard(in: safari)
+        }
+        XCTAssertTrue(safari.buttons["kb.insertPending"].waitForExistence(timeout: 10), "relaunch erased the offer")
+
         // Insert types it here after all, once: the chip goes.
         safari.buttons["kb.insertPending"].tap()
         let expected = expectation("E2E_EXPECT_EN", default: "testing|flow")

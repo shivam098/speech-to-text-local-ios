@@ -525,6 +525,46 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(flow.lastEnd, .user)
     }
 
+    /// The app started again (closed, or it crashed) while a keyboard dictation was offered for "Insert": it's offered
+    /// again (with History off it's nowhere else), but not one a keyboard typed or dismissed meanwhile, nor one too old
+    /// to offer; and no session or dictation comes back with it.
+    @MainActor
+    func testStartingAgainKeepsTheDictationsStillOfferedToKeyboards() throws {
+        store.update { $0.keepHistory = false }
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        let now = Date()
+        func result(_ text: String, finishedAgo: TimeInterval) -> DictationResult {
+            DictationResult(
+                requestID: UUID(), outcome: .text, phrases: [text], text: text, hostID: "notes",
+                finishedAt: now.addingTimeInterval(-finishedAgo))
+        }
+
+        let offered = result("Still on offer.", finishedAgo: 10)
+        let typed = result("Typed meanwhile.", finishedAgo: 20)
+        let old = result("Too old.", finishedAgo: FlowTiming.offerTimeout + 1)
+        try mailbox.writeSnapshot(FlowSnapshot(
+            sessionID: UUID(), phase: .listening, heartbeat: now.addingTimeInterval(-30),
+            dictation: DictationProgress(requestID: UUID(), hostID: "notes", language: .english, startedAt: now),
+            results: [old, offered, typed]))
+        store.noteHandled(typed.requestID)
+
+        let flow = makeFlow()
+        let snapshot = try XCTUnwrap(mailbox.readSnapshot())
+        XCTAssertEqual(snapshot.results, [offered])
+        XCTAssertEqual(snapshot.offer(excluding: store.handledResults(), at: Date()), offered)
+        XCTAssertEqual(snapshot.phase, .off)
+        XCTAssertNil(snapshot.sessionID)
+        XCTAssertNil(snapshot.dictation)
+        XCTAssertFalse(flow.hasSession)
+
+        // Typed by a keyboard now: gone for good, also from the next launch.
+        try mailbox.send(.ack(offered.requestID, .inserted))
+        flow.drainInbox()
+        XCTAssertEqual(mailbox.readSnapshot()?.results, [])
+        _ = makeFlow()
+        XCTAssertEqual(mailbox.readSnapshot()?.results, [])
+    }
+
     /// The microphone stopping mid-dictation (a route change it couldn't be restarted after): what was said is still
     /// written, the session takes no dictation while paused, and it's back once the microphone is.
     @MainActor

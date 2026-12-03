@@ -453,6 +453,20 @@ public struct FlowSessionMachine: Sendable {
         }
     }
 
+    /// The app started again (it was closed, or it crashed): the keyboard results its last snapshot (`previous`) still
+    /// had are kept for the keyboards again, unless a keyboard settled them meanwhile (`settled`: typed or dismissed)
+    /// or they're too old to offer. With History off, they're nowhere else. Nothing else is restored: no session, no
+    /// dictation, no `lastResult` (the app's own screens start afresh).
+    public mutating func restoreResults(from previous: FlowSnapshot?, settled: Set<UUID>, now: Date) {
+        guard let previous else { return }
+        let restored = previous.results.filter { result in
+            !settled.contains(result.requestID) && now.timeIntervalSince(result.finishedAt) < FlowTiming.offerTimeout
+                && !keyboardResults.contains { $0.requestID == result.requestID }
+        }
+
+        keyboardResults = Array((restored + keyboardResults).suffix(Self.maxKeptResults))
+    }
+
     /// Notes a dictation's result: the app's screens wait for `lastResult`, the keyboards read theirs from the snapshot.
     private mutating func keep(_ result: DictationResult, owner: DictationOwner) {
         lastResult = result
