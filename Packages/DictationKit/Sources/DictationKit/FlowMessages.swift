@@ -18,6 +18,12 @@ public enum FlowPhase: String, Codable, Sendable {
 public struct FlowCommand: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case start, stop, cancel, ping, setLanguage, ack
+
+        /// Starts, pings and language changes only count soon after they're sent (`FlowTiming.commandMaxAge`): the
+        /// keyboard has given up on them by then. Stops, cancels and acks are about a dictation and count whenever
+        /// they're read, so a late ✓ or ✕ still turns the microphone off; one for a dictation the app no longer has
+        /// is ignored.
+        public var expires: Bool { self == .start || self == .ping || self == .setLanguage }
     }
 
     /// How the keyboard used a result.
@@ -267,8 +273,13 @@ public enum FlowTiming {
     public static let transcribingTimeout: TimeInterval = 30 * 60
     /// How long a keyboard offers a dictation it didn't get to type.
     public static let offerTimeout: TimeInterval = 120
-    /// Commands older than this are dropped unread: the keyboard has given up on them.
+    /// Starts, pings and language changes older than this are dropped unread: the keyboard has given up on them.
     public static let commandMaxAge: TimeInterval = 10
+    /// The keyboard sends a stop or cancel again this often until the snapshot shows the app acted on it.
+    public static let commandRetryInterval: TimeInterval = 2
+    /// How long a keyboard in the middle of a dictation waits for an app whose heartbeat went quiet (busy, or briefly
+    /// suspended) before it gives the dictation up.
+    public static let appGoneGrace: TimeInterval = 10
     /// The keyboard rereads the snapshot this often while it's shown, in case a notification was missed.
     public static let pollInterval: TimeInterval = 0.5
 }

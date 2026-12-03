@@ -28,8 +28,9 @@ public final class FlowMailbox: @unchecked Sendable {
         return url
     }
 
-    /// The commands waiting, oldest first, each removed as it's read. Commands older than `maxAge` (the keyboard has
-    /// given up on them) and unreadable files are removed unread.
+    /// The commands waiting, oldest first, each removed as it's read. Starts, pings and language changes older than
+    /// `maxAge` (the keyboard has given up on them) and unreadable files are removed unread; stops, cancels and acks are
+    /// always read (`FlowCommand.Kind.expires`).
     public func receive(now: Date = Date(), maxAge: TimeInterval = FlowTiming.commandMaxAge) -> [FlowCommand] {
         lock.lock()
         defer { lock.unlock() }
@@ -40,7 +41,7 @@ public final class FlowMailbox: @unchecked Sendable {
             let data = try? Data(contentsOf: url)
             try? FileManager.default.removeItem(at: url)
             guard let data, let command = try? decoder.decode(FlowCommand.self, from: data) else { continue }
-            if now.timeIntervalSince(command.sentAt) <= maxAge {
+            if !command.kind.expires || now.timeIntervalSince(command.sentAt) <= maxAge {
                 commands.append(command)
             }
         }

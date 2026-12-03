@@ -59,9 +59,10 @@ public enum KeyboardFlowEffect: Equatable, Sendable {
 /// The keyboard's side of the flow session, without any I/O. It never records: the app does, while a session runs.
 /// Start must be acknowledged (the snapshot shows the dictation) within `FlowTiming.startAckTimeout`; the text is
 /// awaited while the app's heartbeat stays fresh, at most `FlowTiming.resultTimeout` (`transcribingTimeout` while the
-/// app says it's still transcribing it). A dictation the app is recording
-/// for another keyboard (the keyboard was closed and opened again, maybe in another app) is taken over: its ✓ and ✕
-/// work here, but its text is only typed in the text box it was started in.
+/// app says it's still transcribing it). ✓ and ✕ are sent again until the snapshot shows the app acted on them, and a
+/// quiet heartbeat mid-dictation gets `FlowTiming.appGoneGrace` before the dictation is given up. A dictation the app
+/// is recording for another keyboard (the keyboard was closed and opened again, maybe in another app) is taken over:
+/// its ✓ and ✕ work here, but its text is only typed in the text box it was started in.
 public struct KeyboardFlowMachine: Sendable {
     public private(set) var state: KeyboardFlowState
     public private(set) var message: String?
@@ -73,6 +74,10 @@ public struct KeyboardFlowMachine: Sendable {
     private var delivered: Set<UUID> = []
     /// The last progress handed over: the poll rereads the snapshot, and only changes are passed on.
     private var lastProgress: KeyboardFlowEffect?
+    /// ✓ or ✕ sent, not acted on yet: sent again every `FlowTiming.commandRetryInterval`.
+    private var pending: (kind: FlowCommand.Kind, requestID: UUID, sentAt: Date)?
+    /// When the app's heartbeat went quiet in the middle of a dictation.
+    private var quietSince: Date?
 
     public init(now: Date) {
         state = .checking(since: now)
@@ -126,6 +131,7 @@ public struct KeyboardFlowMachine: Sendable {
             switch state {
             case .starting(let id, _), .listening(let id):
                 state = .finishing(requestID: id, since: now)
+                pending = (.stop, id, now)
                 return [.send(.stop(id, at: now))]
             default:
                 return []
@@ -136,14 +142,32 @@ public struct KeyboardFlowMachine: Sendable {
             delivered.insert(id)
             state = snapshot?.hasLiveSession(at: now) == true ? .ready : .noSession
             message = nil
+            pending = (.cancel, id, now)
             return [.send(.cancel(id, at: now)), .discardTyped(requestID: id)]
 
         case .startSessionTapped:
             return [.openApp(FlowURL.startSession)]
 
         case .tick(let now):
-            return timeouts(now: now)
+            let effects = timeouts(now: now)
+            return effects + retryPending(now: now)
         }
+    }
+
+    /// ✓ or ✕ the app hasn't acted on yet (the snapshot still shows the dictation listening, or at all after ✕) is
+    /// sent again, so a lost or late command can't leave the microphone recording.
+    private mutating func retryPending(now: Date) -> [KeyboardFlowEffect] {
+        guard let command = pending else { return [] }
+        let shown = snapshot?.dictation?.requestID == command.requestID
+        let waiting = command.kind == .stop ? shown && snapshot?.phase == .listening : shown
+        guard waiting else {
+            pending = nil
+            return []
+        }
+
+        guard now.timeIntervalSince(command.sentAt) >= FlowTiming.commandRetryInterval else { return [] }
+        pending?.sentAt = now
+        return [.send(FlowCommand(kind: command.kind, requestID: command.requestID, sentAt: now))]
     }
 
     private mutating func refresh(now: Date) -> [KeyboardFlowEffect] {
@@ -153,6 +177,11 @@ public struct KeyboardFlowMachine: Sendable {
 
         guard let snap = snapshot, snap.isAlive(at: now) else {
             return appGone(now: now)
+        }
+
+        if quietSince != nil {
+            quietSince = nil
+            message = nil
         }
 
         // A result for the dictation in progress (or one this keyboard is still owed).
@@ -256,15 +285,34 @@ public struct KeyboardFlowMachine: Sendable {
 
             state = .noSession
             return []
-        case .listening, .finishing, .starting:
-            message = "The app stopped. Start a session again."
-            state = .noSession
-            return []
+        case .listening, .finishing:
+            // The app may only be busy or briefly suspended: ask, and keep the dictation (and the ✓ or ✕ waiting for
+            // it) for a while before giving up on it.
+            guard let since = quietSince else {
+                quietSince = now
+                message = "Waiting for the app…"
+                return [.send(.ping(at: now))]
+            }
+
+            guard now.timeIntervalSince(since) >= FlowTiming.appGoneGrace else { return [] }
+            return gaveUp(now: now)
+        case .starting(let id, _):
+            // Cancelled for when the app catches up, so it can't start recording with nobody waiting.
+            delivered.insert(id)
+            return gaveUp(now: now) + [.send(.cancel(id, at: now))]
         case .ready, .sessionStarting:
             // Ask once: the app may only have been slow to write its heartbeat.
             state = .checking(since: now)
             return [.send(.ping(at: now))]
         }
+    }
+
+    private mutating func gaveUp(now: Date) -> [KeyboardFlowEffect] {
+        quietSince = nil
+        pending = nil
+        message = "The app stopped. Start a session again."
+        state = .noSession
+        return []
     }
 
     private mutating func timeouts(now: Date) -> [KeyboardFlowEffect] {
@@ -284,8 +332,11 @@ public struct KeyboardFlowMachine: Sendable {
             if now.timeIntervalSince(since) >= finishingTimeout(id, now: now) {
                 message = "The text didn't arrive in time. It will be in History."
                 delivered.insert(id)
+                pending = nil
                 state = snapshot?.hasLiveSession(at: now) == true ? .ready : .noSession
-                return []
+                // An app still recording it never took ✓: told once more, so the microphone isn't left on.
+                let listening = snapshot?.phase == .listening && snapshot?.dictation?.requestID == id
+                return listening ? [.send(.stop(id, at: now))] : []
             }
 
             return refresh(now: now)

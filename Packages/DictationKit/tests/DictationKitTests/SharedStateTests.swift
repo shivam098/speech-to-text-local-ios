@@ -46,10 +46,26 @@ final class FlowMailboxTests: XCTestCase {
         let now = Date()
         try mailbox.send(.ping(at: now.addingTimeInterval(-FlowTiming.commandMaxAge - 1)))
         try Data("not json".utf8).write(to: mailbox.paths.inbox.appendingPathComponent("0000000000000-x.json"))
-        let fresh = FlowCommand.cancel(UUID(), at: now)
+        try mailbox.send(.start(UUID(), language: .english, hostID: nil, at: now.addingTimeInterval(-60)))
+        try mailbox.send(.setLanguage(.hindiEnglish, at: now.addingTimeInterval(-60)))
+        let fresh = FlowCommand.ping(at: now)
         try mailbox.send(fresh)
         XCTAssertEqual(mailbox.receive(now: now), [fresh])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: mailbox.paths.inbox.path), [])
+    }
+
+    /// A ✓ or ✕ (and an ack) read late still counts: the app was busy or suspended, and the microphone must go off.
+    func testLateStopsCancelsAndAcksAreStillRead() throws {
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        let now = Date()
+        let id = UUID()
+        let late = now.addingTimeInterval(-5 * 60)
+        let commands = [FlowCommand.stop(id, at: late), .cancel(id, at: late), .ack(id, .inserted, at: late)]
+        for command in commands {
+            try mailbox.send(command)
+        }
+
+        XCTAssertEqual(mailbox.receive(now: now), commands)
     }
 
     func testTheSnapshotRoundTrips() throws {
