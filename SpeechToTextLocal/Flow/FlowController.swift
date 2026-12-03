@@ -17,6 +17,25 @@ struct AppDictation: Equatable {
     let source: String
 }
 
+/// How "Start dictation session" (the intent) went.
+enum SessionStartOutcome: Equatable {
+    case ready
+    /// It's still turning on (waiting for the microphone permission, say).
+    case stillStarting
+    case failed(String)
+}
+
+/// How "End dictation session" (the intent) left things.
+enum SessionEndOutcome: Equatable {
+    case noSession
+    /// Ended; the microphone is off.
+    case ended
+    /// The microphone is off; the last dictation is still being written, then the session ends.
+    case writingLastDictation
+    /// Ended, but the microphone stays on for a dictation in the app (the dictation pad).
+    case micInUseByApp
+}
+
 /// The flow session in the app: runs `FlowSessionMachine` with the real microphone, models, App Group mailbox and
 /// Darwin notifications. While a session is on, the audio session keeps the app running in the background (as a voice
 /// recorder does), and only the audio between the keyboard's start and stop is transcribed.
@@ -41,6 +60,10 @@ final class FlowController: ObservableObject {
     @Published private(set) var appDictation: AppDictation?
     /// The last "Dictate to clipboard" result, for its screen.
     @Published private(set) var clipboardResult: DictationResult?
+    /// The microphone is on: what the session card shows, as it is (not as the session's phase suggests).
+    @Published private(set) var micActive = false
+    /// The session ends once the dictation being written is done (the microphone is already off).
+    @Published private(set) var isEnding = false
 
     let engine: SpeechEngine
     let host: EngineHost
@@ -57,6 +80,8 @@ final class FlowController: ObservableObject {
     private var preload: Task<Void, Never>?
     private var preloading: SpeechModelInfo?
     private var clipboardTask: Task<DictationResult, Never>?
+    /// Dictations stopped whose last words are still on their way from the microphone.
+    private var collectingFinalAudio: Set<UUID> = []
     private(set) var isAppActive = true
 
     static let micOffMessage = "Microphone access is off. Turn it on in Settings › Speech To Text Local."
@@ -127,6 +152,44 @@ final class FlowController: ObservableObject {
 
     func endSession() {
         send(.endSession(.user, now: Date()))
+        stopAudioIfUnneeded()
+    }
+
+    /// "Start dictation session" (the intent): opens the session as the keyboard's link does, and waits until the
+    /// microphone is on, or the session failed (no microphone permission, say).
+    func startSessionAndWait(timeout: TimeInterval = 30) async -> SessionStartOutcome {
+        open(FlowURL.startSession)
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            guard let session = machine.session else {
+                return .failed(machine.message ?? "The session ended before the microphone was on.")
+            }
+
+            if session.ready && micActive {
+                return .ready
+            }
+
+            guard Date() < deadline else { return .stillStarting }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// "End dictation session" (the intent): ends it, waits for a dictation being spoken to have its last words in,
+    /// and says how things are left.
+    func endSessionAndWait() async -> SessionEndOutcome {
+        guard hasSession else { return .noSession }
+        endSession()
+        let deadline = Date().addingTimeInterval(2)
+        while !collectingFinalAudio.isEmpty && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        syncAudioState()
+        if micActive && machine.active?.owner == .app {
+            return .micInUseByApp
+        }
+
+        return isEnding ? .writingLastDictation : .ended
     }
 
     func open(_ url: URL) {
@@ -209,10 +272,7 @@ final class FlowController: ObservableObject {
             send(.command(.stop(active.progress.requestID), from: .app, now: Date()))
         }
 
-        if machine.session == nil && machine.active == nil {
-            audio.stop()
-        }
-
+        stopAudioIfUnneeded()
         releaseModelIfIdle()
     }
 
@@ -349,7 +409,30 @@ final class FlowController: ObservableObject {
             apply(effect)
         }
 
+        syncAudioState()
         return effects
+    }
+
+    private func syncAudioState() {
+        let on = audio.isRunning
+        if micActive != on {
+            micActive = on
+        }
+
+        let ending = machine.endAfterDictation != nil
+        if isEnding != ending {
+            isEnding = ending
+        }
+    }
+
+    /// Turns the microphone off once nothing needs it: no session (or one that's ending), no dictation listening, and
+    /// no stopped dictation's last words still on their way.
+    private func stopAudioIfUnneeded() {
+        if !machine.needsAudio && collectingFinalAudio.isEmpty {
+            audio.stop()
+        }
+
+        syncAudioState()
     }
 
     private func apply(_ effect: FlowEffect) {
@@ -459,8 +542,7 @@ final class FlowController: ObservableObject {
     private func tearDown(_ reason: FlowEndReason) {
         lastEnd = reason
         Log.flow.info("session ended: \(reason.rawValue, privacy: .public)")
-        guard !machine.needsAudio else { return }
-        audio.stop()
+        stopAudioIfUnneeded()
         releaseModelIfIdle()
     }
 
@@ -529,11 +611,16 @@ final class FlowController: ObservableObject {
         // The audio is read with the app perhaps in the background and, once the session or the app's dictation
         // needs no microphone, without the audio session keeping it running: iOS gives it some time to finish.
         let background = BackgroundWork("Finish dictation")
+        collectingFinalAudio.insert(requestID)
         Task { [weak self] in
             defer { background.end() }
             // The last words are still on their way from the microphone.
             try? await Task.sleep(nanoseconds: 150_000_000)
             self?.audio.tap.detach(recorder.buffer)
+            self?.collectingFinalAudio.remove(requestID)
+            // With the session ending (or a dictation in the app), the microphone goes off now, before the text is
+            // written.
+            self?.stopAudioIfUnneeded()
             let outcome = await recorder.finish()
             guard let self else { return }
             if self.recorder === recorder {
@@ -545,15 +632,13 @@ final class FlowController: ObservableObject {
                 modelLabel: recorder.config.model.label, now: Date())
             Log.flow.info("dictation done: \(result.outcome.rawValue, privacy: .public)")
             self.send(.finished(result, now: Date()))
-            if !self.machine.needsAudio {
-                self.audio.stop()
-            }
-
+            self.stopAudioIfUnneeded()
             self.releaseModelIfIdle()
         }
     }
 
     private func cancelRecording(_ requestID: UUID) {
+        collectingFinalAudio.remove(requestID)
         if let recorder, recorder.config.requestID == requestID {
             audio.tap.detach(recorder.buffer)
             self.recorder = nil
@@ -567,9 +652,7 @@ final class FlowController: ObservableObject {
                 requestID: requestID, outcome: .cancelled, finishedAt: Date()))
         }
 
-        if !machine.needsAudio {
-            audio.stop()
-        }
+        stopAudioIfUnneeded()
     }
 
     private func languageSwitched(_ language: SpeechLanguage) {

@@ -112,8 +112,15 @@ public struct FlowSessionMachine: Sendable {
         return active.stopping ? .transcribing : .listening
     }
 
-    /// The microphone has to be on: a session, or a dictation in the app.
-    public var needsAudio: Bool { session != nil || active != nil }
+    /// The microphone has to be on: a session that isn't ending, or a dictation still listening. A dictation being
+    /// written needs no microphone once its audio is in (the app waits for its last words: `FlowController`).
+    public var needsAudio: Bool {
+        if let active, !active.stopping {
+            return true
+        }
+
+        return session != nil && endAfterDictation == nil
+    }
 
     /// When an idle session ends.
     public var expiresAt: Date? {
@@ -142,7 +149,11 @@ public struct FlowSessionMachine: Sendable {
             heartbeat = now
             lastActivity = now
             if session != nil {
-                return [.publish(.state)]
+                guard endAfterDictation != nil else { return [.publish(.state)] }
+                // Started again while it was ending (the microphone may be off already): it stays on.
+                endAfterDictation = nil
+                message = nil
+                return [.prepareSession, .publish(.state)]
             }
 
             session = Session(id: UUID(), startedAt: now, ready: false)
@@ -167,8 +178,9 @@ public struct FlowSessionMachine: Sendable {
             guard session != nil else { return [] }
             heartbeat = now
             if let active, active.owner == .keyboard, reason != .failed {
-                // Whatever was said is still transcribed and kept; then the session ends.
-                endAfterDictation = reason
+                // Whatever was said is still transcribed and kept; then the session ends. The microphone goes off as
+                // soon as the dictation's audio is in (`needsAudio`), before the text is written.
+                endAfterDictation = endAfterDictation ?? reason
                 if active.stopping {
                     return [.publish(.state)]
                 }

@@ -191,9 +191,13 @@ struct SessionCard: View {
 
     private var phase: FlowPhase { flow.state.phase }
 
-    private var micOn: Bool { phase != .off || flow.appDictation != nil }
+    private var micOn: Bool { flow.micActive }
 
     private var title: String {
+        if flow.isEnding {
+            return "Ending…"
+        }
+
         switch phase {
         case .off: return "Session off"
         case .starting: return "Starting…"
@@ -249,6 +253,12 @@ struct SessionCard: View {
                         .foregroundStyle(.orange)
                 }
             case .listening, .transcribing:
+                if flow.isEnding {
+                    Text("The microphone is off. The last dictation is being written; then the session ends.")
+                        .font(.subheadline)
+                        .accessibilityIdentifier("session.ending")
+                }
+
                 if let progress = flow.state.dictation {
                     HStack {
                         LevelMeter(level: phase == .listening ? progress.level : 0, color: .orange)

@@ -177,15 +177,42 @@ final class FlowSessionMachineTests: XCTestCase {
         var m = readyMachine()
         let id = UUID()
         _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: t0), from: .keyboard, now: t0))
+        XCTAssertTrue(m.needsAudio)
         XCTAssertEqual(
             m.handle(.endSession(.interrupted, now: at(3))), [.finishRecording(requestID: id), .publish(.state)])
         XCTAssertEqual(m.phase, .transcribing)
+        XCTAssertFalse(m.needsAudio, "the microphone goes off while the text is written")
+        XCTAssertEqual(m.handle(.endSession(.user, now: at(3.5))), [.publish(.state)])
+        XCTAssertFalse(m.needsAudio)
         let result = DictationResult(requestID: id, outcome: .text, phrases: ["a"], text: "A.", finishedAt: at(4))
         XCTAssertEqual(
             m.handle(.finished(result, now: at(4))),
             [.deliver(result, owner: .keyboard), .publish(.result), .tearDownSession(.interrupted), .publish(.state)])
         XCTAssertEqual(m.phase, .off)
         XCTAssertEqual(m.snapshot.lastResult, result, "the text stays for the keyboard")
+    }
+
+    func testTheSessionKeepsTheMicrophoneWhileADictationIsWritten() {
+        var m = readyMachine()
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: t0), from: .keyboard, now: t0))
+        _ = m.handle(.command(.stop(id, at: at(2)), from: .keyboard, now: at(2)))
+        XCTAssertEqual(m.phase, .transcribing)
+        XCTAssertTrue(m.needsAudio, "it keeps the app running in the background, ready for the next dictation")
+    }
+
+    func testStartingTheSessionAgainWhileItEndsKeepsItOn() {
+        var m = readyMachine()
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: t0), from: .keyboard, now: t0))
+        _ = m.handle(.endSession(.user, now: at(2)))
+        XCTAssertFalse(m.needsAudio)
+        XCTAssertEqual(m.handle(.startSession(now: at(3))), [.prepareSession, .publish(.state)])
+        XCTAssertNil(m.endAfterDictation)
+        XCTAssertTrue(m.needsAudio)
+        let result = DictationResult(requestID: id, outcome: .text, phrases: ["a"], text: "A.", finishedAt: at(4))
+        XCTAssertEqual(m.handle(.finished(result, now: at(4))), [.deliver(result, owner: .keyboard), .publish(.result)])
+        XCTAssertEqual(m.phase, .ready)
     }
 
     func testAFailedMicrophoneDropsTheDictationWithAnError() {

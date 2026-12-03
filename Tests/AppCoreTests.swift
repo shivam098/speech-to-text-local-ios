@@ -524,6 +524,69 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(flow.lastEnd, .user)
     }
 
+    /// "End dictation session" during a keyboard dictation: the microphone goes off once its audio is in, the text is
+    /// still written and kept, then the session ends.
+    @MainActor
+    func testEndingTheSessionTurnsTheMicrophoneOffBeforeTheLastDictationIsWritten() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let engine = WatchingEngine()
+        let flow = makeFlow(engine: engine)
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        flow.sceneBecameActive()
+        flow.startSession()
+        try await wait("the session") { mailbox.readSnapshot()?.phase == .ready }
+        XCTAssertTrue(flow.micActive)
+
+        let id = UUID()
+        try mailbox.send(.start(id, language: .english, hostID: "notes"))
+        flow.drainInbox()
+        try await wait("listening") { mailbox.readSnapshot()?.dictation?.requestID == id }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        engine.transcribeDelay = 1_500_000_000
+
+        let ended = await flow.endSessionAndWait()
+        XCTAssertEqual(ended, .writingLastDictation)
+        XCTAssertFalse(flow.micActive, "the microphone is off while the text is written")
+        XCTAssertTrue(flow.isEnding)
+        XCTAssertEqual(mailbox.readSnapshot()?.phase, .transcribing)
+
+        try await wait("the result", timeout: 15) { mailbox.readSnapshot()?.phase == .off }
+        XCTAssertEqual(flow.history.load().map(\.text), ["Testing the flow."])
+        XCTAssertFalse(flow.isEnding)
+        XCTAssertEqual(flow.lastEnd, .user)
+        let again = await flow.endSessionAndWait()
+        XCTAssertEqual(again, .noSession)
+    }
+
+    /// "Start dictation session" finishes once the microphone is on, or fails with the reason.
+    @MainActor
+    func testStartingFromTheShortcutWaitsForTheMicrophoneOrSaysWhyNot() async throws {
+        let broken = root.appendingPathComponent("broken.wav")
+        try Data("not audio".utf8).write(to: broken)
+        UserDefaults.standard.set(broken.path, forKey: "DebugAudioFile")
+        let flow = makeFlow()
+        let failed = await flow.startSessionAndWait(timeout: 5)
+        guard case .failed(let message) = failed else {
+            return XCTFail("\(failed)")
+        }
+
+        XCTAssertTrue(message.hasPrefix("The microphone didn't start"), message)
+        XCTAssertFalse(flow.hasSession)
+        XCTAssertFalse(flow.micActive)
+
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let started = await flow.startSessionAndWait(timeout: 5)
+        XCTAssertEqual(started, .ready)
+        XCTAssertTrue(flow.micActive)
+        let ended = await flow.endSessionAndWait()
+        XCTAssertEqual(ended, .ended)
+        XCTAssertFalse(flow.micActive)
+    }
+
     /// A dictation in the app may use the GPU, but if the app is left before it's finished, the rest runs on the CPU.
     @MainActor
     func testADictationInTheAppFinishesOnTheCPUWhenTheAppIsLeft() async throws {

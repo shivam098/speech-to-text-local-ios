@@ -2,8 +2,16 @@ import AppIntents
 import DictationKit
 import Foundation
 
+/// An intent that couldn't do its job, with the reason (Shortcuts shows it, and the shortcut stops).
+struct FlowIntentError: Error, CustomLocalizedStringResourceConvertible {
+    let message: String
+
+    var localizedStringResource: LocalizedStringResource { "\(message)" }
+}
+
 /// "Start dictation session": for the Action button, Shortcuts and Siri. Opens the app (iOS only lets an app start
-/// recording in the foreground) and starts a flow session; then go back and dictate with the keyboard.
+/// recording in the foreground) and starts a flow session; then go back and dictate with the keyboard. It finishes
+/// once the microphone is on, or fails with the reason (no microphone permission, say).
 struct StartDictationSessionIntent: AppIntent {
     static let title: LocalizedStringResource = "Start dictation session"
     static let description = IntentDescription(
@@ -15,25 +23,35 @@ struct StartDictationSessionIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        FlowController.shared.open(FlowURL.startSession)
-        return .result(dialog: "Session on. Go back to your app and tap the keyboard's mic.")
+        switch await FlowController.shared.startSessionAndWait() {
+        case .ready:
+            return .result(dialog: "Session on. Go back to your app and tap the keyboard's mic.")
+        case .stillStarting:
+            return .result(dialog: "The session is still starting. Check Speech To Text Local, then go back to your app.")
+        case .failed(let message):
+            throw FlowIntentError(message: message)
+        }
     }
 }
 
-/// "End dictation session": turns the microphone off.
+/// "End dictation session": turns the microphone off. A dictation being spoken is still written (with the microphone
+/// off) and kept.
 struct EndDictationSessionIntent: AppIntent {
     static let title: LocalizedStringResource = "End dictation session"
     static let description = IntentDescription("Turns the microphone off and ends the flow session.")
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let flow = FlowController.shared
-        guard flow.hasSession else {
+        switch await FlowController.shared.endSessionAndWait() {
+        case .noSession:
             return .result(dialog: "No session is on.")
+        case .ended:
+            return .result(dialog: "Session ended. The microphone is off.")
+        case .writingLastDictation:
+            return .result(dialog: "The microphone is off. The last dictation is still being written; then the session ends.")
+        case .micInUseByApp:
+            return .result(dialog: "Session ended. The microphone stays on for the dictation in the app until you stop it.")
         }
-
-        flow.endSession()
-        return .result(dialog: "Session ended. The microphone is off.")
     }
 }
 
