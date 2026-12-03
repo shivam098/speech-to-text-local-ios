@@ -1,0 +1,436 @@
+import DictationKit
+import SwiftUI
+import ThumbFreeCore
+import UIKit
+
+/// The keyboard's side of the flow session. It never records (iOS keeps the microphone from keyboards): the app does,
+/// in a flow session, and this sends it start and stop, shows the level and the words, and types the text. One per
+/// extension process, so a dictation survives the keyboard being closed and opened again.
+@MainActor
+final class KeyboardModel: ObservableObject {
+    static let shared = KeyboardModel()
+
+    @Published private(set) var state: KeyboardFlowState
+    /// The session's news ("Didn't hear anything", "The app stopped").
+    @Published private(set) var message: String?
+    /// The keyboard's own, until the next key.
+    @Published private(set) var notice: String?
+    @Published private(set) var snapshot: FlowSnapshot?
+    /// The words heard but not typed yet.
+    @Published private(set) var preview = ""
+    @Published private(set) var level: Float = 0
+    @Published private(set) var startedAt: Date?
+    @Published private(set) var language: SpeechLanguage
+    /// A dictation that wasn't typed here (it was started in another app or text box): "Insert here".
+    @Published private(set) var pendingInsert: DictationResult?
+    @Published private(set) var canUndo = false
+    /// The clock key's list: recent dictations from History, to type again.
+    @Published private(set) var showingHistory = false
+    @Published private(set) var recent: [HistoryItem] = []
+    @Published private(set) var needsGlobeKey = false
+    @Published private(set) var returnKeyTitle = "return"
+
+    private var machine: KeyboardFlowMachine
+    private let mailbox = FlowMailbox(paths: .shared)
+    private let store = SettingsStore.shared
+    private var observation: DarwinNotifier.Observation?
+    private var poll: Timer?
+    private weak var controller: KeyboardViewController?
+    private var typing: (requestID: UUID, live: LiveTyping)?
+    private var lastInsert: String?
+    private var handled: Set<UUID> = []
+    private var languageChangedAt: Date?
+    private var deleteTimer: Timer?
+    private var deleteRepeats = 0
+
+    init() {
+        let now = Date()
+        machine = KeyboardFlowMachine(now: now)
+        state = machine.state
+        language = SettingsStore.shared.load().language
+    }
+
+    private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
+
+    var modelLabel: String {
+        guard let snapshot, snapshot.hasLiveSession(at: Date()), !snapshot.modelLabel.isEmpty else {
+            return language.title
+        }
+
+        return snapshot.modelLabel
+    }
+
+    var isStubEngine: Bool { snapshot?.engineName.lowercased().contains("stub") == true }
+
+    // MARK: The keyboard on screen
+
+    func attach(_ controller: KeyboardViewController) {
+        self.controller = controller
+        refreshKeys()
+        let full = controller.hasFullAccess
+        if full {
+            store.noteKeyboardShown(hasFullAccess: true)
+            language = store.load().language
+            if observation == nil {
+                observation = DarwinNotifier.shared.observe(FlowSignal.appToKeyboard) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.readSnapshot() }
+                }
+            }
+
+            poll?.invalidate()
+            poll = Timer.scheduledTimer(withTimeInterval: FlowTiming.pollInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pollTick() }
+            }
+        }
+
+        snapshot = full ? mailbox.readSnapshot() : nil
+        run(machine.handle(.snapshot(snapshot, now: Date())))
+        run(machine.handle(.appeared(hasFullAccess: full, hostID: controller.hostID, now: Date())))
+    }
+
+    func detach(_ controller: KeyboardViewController) {
+        guard self.controller === controller else { return }
+        poll?.invalidate()
+        poll = nil
+        observation?.cancel()
+        observation = nil
+        stopDeleteRepeat()
+    }
+
+    /// The text box changed (another field, or the cursor moved).
+    func textChanged(_ controller: KeyboardViewController) {
+        guard self.controller === controller else { return }
+        refreshKeys()
+        if controller.hostID != machine.hostID {
+            run(machine.handle(.appeared(hasFullAccess: controller.hasFullAccess, hostID: controller.hostID, now: Date())))
+        }
+    }
+
+    private func refreshKeys() {
+        guard let controller else { return }
+        needsGlobeKey = controller.needsInputModeSwitchKey
+        returnKeyTitle = Self.title(for: controller.textDocumentProxy.returnKeyType ?? .default)
+    }
+
+    private func pollTick() {
+        readSnapshot()
+        run(machine.handle(.tick(now: Date())))
+    }
+
+    private func readSnapshot() {
+        let snap = mailbox.readSnapshot()
+        snapshot = snap
+        run(machine.handle(.snapshot(snap, now: Date())))
+    }
+
+    // MARK: Keys
+
+    func micTapped() {
+        notice = nil
+        showingHistory = false
+        guard state == .ready || state == .noSession else { return }
+        let before = state
+        run(machine.handle(.micTapped(language: language, now: Date())))
+        if before == .ready, let id = machine.ownRequestID, let proxy {
+            typing = (id, DictationText.liveTyping(
+                textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load()))
+            preview = ""
+            haptic(.medium)
+        }
+    }
+
+    func doneTapped() {
+        notice = nil
+        run(machine.handle(.doneTapped(now: Date())))
+        haptic(.light)
+    }
+
+    func cancelTapped() {
+        notice = nil
+        run(machine.handle(.cancelTapped(now: Date())))
+        haptic(.light)
+    }
+
+    func startSessionTapped() {
+        run(machine.handle(.startSessionTapped))
+    }
+
+    func openSetup() {
+        controller?.openApp(FlowURL.setup)
+    }
+
+    func toggleLanguage() {
+        notice = nil
+        let new = language.toggled
+        language = new
+        languageChangedAt = Date()
+        store.update { $0.language = new }
+        if snapshot?.hasLiveSession(at: Date()) == true {
+            send(.setLanguage(new))
+        }
+
+        haptic(.light)
+    }
+
+    func space() {
+        notice = nil
+        lastInsert = nil
+        proxy?.insertText(" ")
+        syncUndo()
+    }
+
+    func returnKey() {
+        notice = nil
+        lastInsert = nil
+        proxy?.insertText("\n")
+        syncUndo()
+    }
+
+    func deleteDown() {
+        notice = nil
+        lastInsert = nil
+        syncUndo()
+        proxy?.deleteBackward()
+        deleteRepeats = 0
+        deleteTimer?.invalidate()
+        deleteTimer = Timer.scheduledTimer(withTimeInterval: KeyRepeat.initialDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.repeatDelete() }
+        }
+    }
+
+    private func repeatDelete() {
+        proxy?.deleteBackward()
+        deleteRepeats += 1
+        deleteTimer = Timer.scheduledTimer(
+            withTimeInterval: KeyRepeat.interval(afterRepeats: deleteRepeats), repeats: false
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.repeatDelete() }
+        }
+    }
+
+    func deleteUp() {
+        stopDeleteRepeat()
+    }
+
+    private func stopDeleteRepeat() {
+        deleteTimer?.invalidate()
+        deleteTimer = nil
+    }
+
+    func nextKeyboard() {
+        controller?.advanceToNextInputMode()
+    }
+
+    /// Takes back the last dictation typed, if it's still right before the cursor.
+    func undo() {
+        guard let inserted = lastInsert, let proxy else { return }
+        if let count = TextUndo.deleteCount(inserted: inserted, before: proxy.documentContextBeforeInput) {
+            for _ in 0..<count {
+                proxy.deleteBackward()
+            }
+        } else {
+            notice = "The text before the cursor changed, so nothing was undone."
+        }
+
+        lastInsert = nil
+        syncUndo()
+        haptic(.light)
+    }
+
+    /// Types a dictation that was kept in History (started in another app or text box) here.
+    func insertPending() {
+        notice = nil
+        guard let result = pendingInsert, let proxy else { return }
+        let typing = DictationText.liveTyping(
+            textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
+        let text = typing.finish(result.phrases)
+        if !text.isEmpty {
+            proxy.insertText(text)
+        }
+
+        lastInsert = typing.typed
+        pendingInsert = nil
+        syncUndo()
+        haptic(.medium)
+    }
+
+    func dismissPending() {
+        pendingInsert = nil
+    }
+
+    func toggleHistory() {
+        notice = nil
+        if showingHistory {
+            showingHistory = false
+            return
+        }
+
+        recent = Array(HistoryStore.shared.load().prefix(20))
+        showingHistory = true
+    }
+
+    /// Types a dictation from History again, where the cursor is.
+    func insertHistory(_ item: HistoryItem) {
+        guard let proxy else { return }
+        let before = proxy.documentContextBeforeInput ?? ""
+        let text = (before.isEmpty || before.last?.isWhitespace == true ? "" : " ") + item.text
+        proxy.insertText(text)
+        lastInsert = text
+        showingHistory = false
+        syncUndo()
+        haptic(.light)
+    }
+
+    // MARK: The machine
+
+    private func run(_ effects: [KeyboardFlowEffect]) {
+        for effect in effects {
+            switch effect {
+            case .send(let command):
+                send(command)
+            case .openApp(let url):
+                if controller?.openApp(url) != true {
+                    notice = "Open Speech To Text Local and tap Start session."
+                }
+            case .progress(let progress, let own):
+                show(progress, own: own)
+            case .deliver(let result, let insert):
+                deliver(result, insert: insert)
+            case .discardTyped(let requestID):
+                discard(requestID)
+            }
+        }
+
+        sync()
+    }
+
+    private func sync() {
+        if state != machine.state {
+            state = machine.state
+        }
+
+        if state.isDictating {
+            showingHistory = false
+        } else {
+            level = 0
+            startedAt = nil
+            if typing == nil {
+                preview = ""
+            }
+        }
+
+        if message != machine.message {
+            message = machine.message
+        }
+        if let snap = machine.snapshot, snap.hasLiveSession(at: Date()),
+           Date().timeIntervalSince(languageChangedAt ?? .distantPast) > 2, snap.language != language {
+            language = snap.language
+        }
+
+        // A dictation that ended while this keyboard wasn't looking (closed, or in another app): offered here.
+        if let result = machine.snapshot?.lastResult, result.outcome == .text, !handled.contains(result.requestID),
+           !state.isDictating, Date().timeIntervalSince(result.finishedAt) < 120, pendingInsert == nil {
+            handled.insert(result.requestID)
+            pendingInsert = result
+        }
+    }
+
+    private func send(_ command: FlowCommand) {
+        do {
+            _ = try mailbox.send(command)
+            DarwinNotifier.shared.post(FlowSignal(command.kind))
+        } catch {
+            notice = "Couldn't reach the app. Is Full Access on?"
+        }
+    }
+
+    private func show(_ progress: DictationProgress, own: Bool) {
+        level = progress.level
+        startedAt = progress.startedAt
+        if own, let typing, typing.requestID == progress.requestID, let proxy {
+            let step = typing.live.update(progress.phrases, progress.partial)
+            if !step.type.isEmpty {
+                proxy.insertText(step.type)
+            }
+
+            preview = step.pending
+        } else {
+            preview = LiveText.join(progress.phrases, progress.partial)
+        }
+    }
+
+    private func deliver(_ result: DictationResult, insert: Bool) {
+        handled.insert(result.requestID)
+        defer {
+            typing = nil
+            preview = ""
+            syncUndo()
+        }
+
+        guard insert, let proxy else {
+            pendingInsert = result
+            send(.ack(result.requestID, .savedToHistory))
+            return
+        }
+
+        let live = typing?.requestID == result.requestID
+            ? typing!.live
+            : DictationText.liveTyping(
+                textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
+        let rest = live.finish(result.phrases)
+        if !rest.isEmpty {
+            proxy.insertText(rest)
+        }
+
+        lastInsert = live.typed.isEmpty ? nil : live.typed
+        send(.ack(result.requestID, .inserted))
+        notifyHaptic(.success)
+    }
+
+    /// ✕: whatever this dictation typed while it was spoken is taken back.
+    private func discard(_ requestID: UUID) {
+        defer {
+            if typing?.requestID == requestID {
+                typing = nil
+            }
+
+            preview = ""
+        }
+
+        guard let typing, typing.requestID == requestID, let proxy, !typing.live.typed.isEmpty,
+              let count = TextUndo.deleteCount(inserted: typing.live.typed, before: proxy.documentContextBeforeInput)
+        else { return }
+        for _ in 0..<count {
+            proxy.deleteBackward()
+        }
+    }
+
+    private func syncUndo() {
+        canUndo = lastInsert != nil
+    }
+
+    private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        guard controller?.hasFullAccess == true, store.load().haptics else { return }
+        UIImpactFeedbackGenerator(style: style).impactOccurred()
+    }
+
+    private func notifyHaptic(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        guard controller?.hasFullAccess == true, store.load().haptics else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(type)
+    }
+
+    static func title(for returnKey: UIReturnKeyType) -> String {
+        switch returnKey {
+        case .go: return "go"
+        case .google, .yahoo, .search: return "search"
+        case .join: return "join"
+        case .next: return "next"
+        case .route: return "route"
+        case .send: return "send"
+        case .done: return "done"
+        case .emergencyCall: return "call"
+        case .continue: return "continue"
+        default: return "return"
+        }
+    }
+}

@@ -22,6 +22,7 @@ targets:
       - path: SpeechToTextLocal
     dependencies:
       - package: DictationKit
+      - target: SpeechToTextLocalKeyboard
     entitlements:
       path: SpeechToTextLocal/SpeechToTextLocal.entitlements
       properties:
@@ -52,6 +53,43 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+  # The keyboard: a mic button, ✓ / ✕ and a few keys. iOS keeps the microphone from keyboards, so it asks the app
+  # (through the App Group, which needs Full Access) to record and transcribe.
+  SpeechToTextLocalKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: SpeechToTextLocalKeyboard
+    dependencies:
+      - package: DictationKit
+    entitlements:
+      path: SpeechToTextLocalKeyboard/SpeechToTextLocalKeyboard.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.speechtotextlocal.app
+    info:
+      path: SpeechToTextLocalKeyboard/Info.plist
+      properties:
+        CFBundleDisplayName: Speech To Text Local
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes:
+            RequestsOpenAccess: true
+            PrimaryLanguage: en-IN
+            IsASCIICapable: false
+            PrefersRightToLeft: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app.keyboard
+        PRODUCT_NAME: SpeechToTextLocalKeyboard
+        GENERATE_INFOPLIST_FILE: "YES"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic
   SpeechToTextLocalTests:
