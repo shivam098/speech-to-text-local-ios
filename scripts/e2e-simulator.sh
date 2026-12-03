@@ -10,6 +10,9 @@
 #   scripts/e2e-simulator.sh                                   # all of it (about 20 minutes)
 #   scripts/e2e-simulator.sh FlowE2ETests/test2DictateInAnotherApp FlowE2ETests/testModel1EnglishFast
 #
+# A run of only some tests starts with FlowE2ETests/test1SetUpTheKeyboard (added if it isn't there): the others need the
+# keyboard added with Full Access and onboarding done, which a fresh simulator hasn't. It's quick when they already are.
+#
 # SIMULATOR (default "iPhone 17 Pro dictation", made if missing), DERIVED (.build/dictation-dd) and SHOTS
 # (.build/e2e-screenshots) can be set. E2E_EXPECT_EN / E2E_EXPECT_HI: words the typed text must contain ("|" between
 # alternatives, "&" between words that must all be there).
@@ -21,6 +24,14 @@ DERIVED="${DERIVED:-.build/dictation-dd}"
 SHOTS="${SHOTS:-.build/e2e-screenshots}"
 AUDIO="$PWD/.build/test-audio"
 ONLY=()
+SETUP=FlowE2ETests/test1SetUpTheKeyboard
+if [ $# -gt 0 ]; then
+    case " $* " in
+        *" $SETUP "* | *" FlowE2ETests "*) ;;
+        *) set -- "$SETUP" "$@" ;;
+    esac
+fi
+
 for test in "$@"; do
     ONLY+=("-only-testing:SpeechToTextLocalUITests/$test")
 done

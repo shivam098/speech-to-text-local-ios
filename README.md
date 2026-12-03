@@ -135,6 +135,9 @@ E2E_EXPECT_EN="testing&pull request" scripts/e2e-simulator.sh
 scripts/e2e-simulator.sh FlowE2ETests/testModel4HindiEnglishFast   # or only some tests
 ```
 
+A run of only some tests starts with `FlowE2ETests/test1SetUpTheKeyboard` (the script adds it), so it also works on a
+fresh simulator: the others need the keyboard added with Full Access and onboarding done.
+
 The end-to-end test needs no microphone: the DEBUG app plays sound files made with `say` instead
 (`-DebugAudioFile <path>`), so every run hears the same speech. `E2E_EXPECT_EN` and `E2E_EXPECT_HI` are the words the
 typed text must contain ("|" between alternatives, "&" between words that must all be there). Screenshots go to
