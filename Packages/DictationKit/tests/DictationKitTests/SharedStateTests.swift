@@ -89,6 +89,21 @@ final class FlowMailboxTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         XCTAssertEqual(count, 1, "a released observation hears nothing more")
     }
+
+    func testOnlyAKeyboardsRecentTextIsOfferedToKeyboards() {
+        let now = Date()
+        let keyboards = DictationResult(requestID: UUID(), outcome: .text, text: "Hi.", hostID: "notes", finishedAt: now)
+        XCTAssertTrue(keyboards.isOfferedToKeyboards(at: now.addingTimeInterval(60)))
+        XCTAssertFalse(keyboards.isOfferedToKeyboards(at: now.addingTimeInterval(FlowTiming.offerTimeout + 1)))
+
+        var inTheApp = keyboards
+        inTheApp.hostID = nil
+        XCTAssertFalse(inTheApp.isOfferedToKeyboards(at: now), "the pad's or the clipboard's dictation")
+
+        var empty = keyboards
+        empty.outcome = .empty
+        XCTAssertFalse(empty.isOfferedToKeyboards(at: now))
+    }
 }
 
 final class HistoryStoreTests: XCTestCase {

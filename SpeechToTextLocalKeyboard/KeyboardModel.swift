@@ -325,9 +325,9 @@ final class KeyboardModel: ObservableObject {
             language = snap.language
         }
 
-        // A dictation that ended while this keyboard wasn't looking (closed, or in another app): offered here.
-        if let result = machine.snapshot?.lastResult, result.outcome == .text, !handled.contains(result.requestID),
-           !state.isDictating, Date().timeIntervalSince(result.finishedAt) < 120, pendingInsert == nil {
+        // A keyboard dictation that ended while this keyboard wasn't looking (closed, or in another app): offered here.
+        if let result = machine.snapshot?.lastResult, result.isOfferedToKeyboards(at: Date()),
+           !handled.contains(result.requestID), !state.isDictating, pendingInsert == nil {
             handled.insert(result.requestID)
             pendingInsert = result
         }

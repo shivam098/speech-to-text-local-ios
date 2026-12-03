@@ -161,6 +161,13 @@ public struct DictationResult: Codable, Equatable, Sendable {
         self.duration = duration
         self.modelLabel = modelLabel
     }
+
+    /// A keyboard dictation's text the keyboard didn't get to type (it was closed, or came back in another app),
+    /// still recent enough for a keyboard to offer it ("Insert: …"). The app's own dictations (the pad, the clipboard)
+    /// have no text box, so they're never offered.
+    public func isOfferedToKeyboards(at now: Date) -> Bool {
+        outcome == .text && hostID != nil && now.timeIntervalSince(finishedAt) < FlowTiming.offerTimeout
+    }
 }
 
 /// App → keyboard: the session's whole state, written atomically to `FlowPaths.snapshot`.
@@ -258,6 +265,8 @@ public enum FlowTiming {
     /// The longest it waits while the app says it's still transcribing that dictation: Hindi + English accurate reads
     /// a long dictation on the CPU in the background, which can take several minutes.
     public static let transcribingTimeout: TimeInterval = 30 * 60
+    /// How long a keyboard offers a dictation it didn't get to type.
+    public static let offerTimeout: TimeInterval = 120
     /// Commands older than this are dropped unread: the keyboard has given up on them.
     public static let commandMaxAge: TimeInterval = 10
     /// The keyboard rereads the snapshot this often while it's shown, in case a notification was missed.
