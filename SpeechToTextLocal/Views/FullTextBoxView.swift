@@ -26,7 +26,7 @@ private struct FullTextBox: UIViewRepresentable {
     let text: String
 
     func makeUIView(context: Context) -> UITextField {
-        let field = UITextField()
+        let field = EndOfTextField()
         field.text = text
         field.borderStyle = .roundedRect
         field.accessibilityIdentifier = "e2e.fullTextBox"
@@ -38,6 +38,11 @@ private struct FullTextBox: UIViewRepresentable {
 
     func makeCoordinator() -> Limit {
         Limit(count: text.count)
+    }
+
+    // History can be wider than the field; the test tap must still land after the repeated words.
+    private final class EndOfTextField: UITextField {
+        override func closestPosition(to point: CGPoint) -> UITextPosition? { endOfDocument }
     }
 
     final class Limit: NSObject, UITextFieldDelegate {

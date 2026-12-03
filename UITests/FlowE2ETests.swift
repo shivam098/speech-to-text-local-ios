@@ -31,7 +31,10 @@ final class FlowE2ETests: XCTestCase {
 
         addKeyboardInSettings()
 
-        app.activate()
+        // Settings can terminate the host when it grants the extension Full Access. Start a fresh process without
+        // repeating the initial state reset instead of trying to activate a process that may already be gone.
+        app.launchArguments = []
+        app.launch()
         // The app notices Full Access once the keyboard has been shown with it; the step list updates when the app
         // comes back.
         XCTAssertTrue(app.buttons["onboarding.done"].waitForExistence(timeout: 10))
@@ -261,13 +264,14 @@ final class FlowE2ETests: XCTestCase {
         let undo = app.buttons["kb.undo"]
         XCTAssertTrue(undo.waitForExistence(timeout: 5))
         screenshot("16b-full-text-box")
-        if undo.isEnabled {
+        let offeredUndo = undo.isEnabled
+        if offeredUndo {
             undo.tap()
             sleep(1)
         }
 
         XCTAssertEqual(typed(box), full, "undo deleted text the keyboard never typed")
-        XCTAssertFalse(undo.isEnabled, "undo was offered for text the text box refused")
+        XCTAssertFalse(offeredUndo, "undo was offered for text the text box refused")
     }
 
     /// The in-app dictation pad, which records without a session.
