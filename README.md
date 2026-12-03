@@ -54,8 +54,9 @@ Everything goes through the App Group `group.com.speechtotextlocal.app`:
   even before the app has acknowledged the start, until a snapshot proves the app acted on that request (its
   receipt, its result, or transcribing it after ✓) or the dictation is over; an older snapshot, or one it can't
   read, proves nothing. The app acts on a stop or cancel only for the keyboard's own dictation. A language switch on
-  the keyboard stays until the app's receipt for it arrives (or 10 s pass); then the key follows the session's
-  language again.
+  the keyboard is saved immediately. If the heartbeat is stale or unreadable, the key keeps that choice and sends
+  it when a live session answers. Once sent, the choice stays until its receipt arrives or the command expires
+  after 10 s; then the key follows the session's language again.
 - App → keyboard: `Flow/snapshot.json`, written atomically (session, phase, request ID and owner, level, time,
   phrases, preview, the keyboard's results by request ID, heartbeat), and Darwin notifications (state, level, partial,
   result, heartbeat). The keyboard also rereads it every 0.5 s while it's shown.

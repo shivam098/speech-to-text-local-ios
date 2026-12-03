@@ -516,7 +516,7 @@ final class KeyboardFlowMachineTests: XCTestCase {
 
     func testALanguageChangeHoldsUntilTheAppHasReadIt() throws {
         var language = KeyboardLanguage(.english)
-        let first = try XCTUnwrap(language.toggle(liveSession: true, now: at(0)))
+        let first = try XCTUnwrap(language.toggle(with: snapshot(.ready, heartbeat: 0), now: at(0)))
         XCTAssertEqual(first.kind, .setLanguage)
         XCTAssertEqual(first.language, .hindiEnglish)
 
@@ -526,7 +526,7 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(language.language, .hindiEnglish)
 
         // Switched again before the app answered: only the last change sent counts.
-        let second = try XCTUnwrap(language.toggle(liveSession: true, now: at(4)))
+        let second = try XCTUnwrap(language.toggle(with: snapshot(.ready, heartbeat: 4), now: at(4)))
         language.sync(
             with: snapshot(.ready, heartbeat: 5, receipts: [.init(.setLanguage, first.id)], language: .hindiEnglish),
             now: at(5))
@@ -545,7 +545,7 @@ final class KeyboardFlowMachineTests: XCTestCase {
 
     func testALanguageChangeTheAppNeverReadsIsGivenUp() throws {
         var language = KeyboardLanguage(.english)
-        _ = try XCTUnwrap(language.toggle(liveSession: true, now: at(0)))
+        _ = try XCTUnwrap(language.toggle(with: snapshot(.ready, heartbeat: 0), now: at(0)))
         language.sync(with: snapshot(.ready, heartbeat: FlowTiming.commandMaxAge), now: at(FlowTiming.commandMaxAge))
         XCTAssertEqual(language.language, .hindiEnglish)
 
@@ -556,10 +556,33 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertNil(language.pending)
 
         // No session: the setting is enough, nothing is sent and the setting is read as the keyboard appears.
-        XCTAssertNil(language.toggle(liveSession: false, now: at(20)))
+        XCTAssertNil(language.toggle(with: snapshot(.off, heartbeat: 20), now: at(20)))
         XCTAssertEqual(language.language, .hindiEnglish)
         XCTAssertNil(language.pending)
         language.load(.english)
         XCTAssertEqual(language.language, .english)
+    }
+
+    func testLanguageSwitchedDuringASilentHeartbeatIsSentWhenTheSessionAnswers() throws {
+        for silent in [nil, snapshot(.ready, heartbeat: 0)] {
+            var language = KeyboardLanguage(.english)
+            XCTAssertNil(language.toggle(with: silent, now: at(6)))
+            language.load(.english)
+            XCTAssertNil(language.sync(with: silent, now: at(20)))
+            XCTAssertEqual(language.language, .hindiEnglish, "an unsent choice cannot have expired")
+
+            let reply = snapshot(.ready, heartbeat: 21, language: .english)
+            let command = try XCTUnwrap(language.sync(with: reply, now: at(21)))
+            XCTAssertEqual(command.language, .hindiEnglish)
+            XCTAssertEqual(command.sentAt, at(21))
+            XCTAssertNil(language.sync(with: reply, now: at(22)), "send only once")
+            var keyboard = readyKeyboard()
+            let start = sent(keyboard.handle(.micTapped(language: language.language, now: at(22)))).first
+            XCTAssertEqual(start?.language, .hindiEnglish, "a ping reply must not undo the switch")
+
+            let receipt = snapshot(.ready, heartbeat: 23, receipts: [.init(.setLanguage, command.id)], language: .hindiEnglish)
+            XCTAssertNil(language.sync(with: receipt, now: at(23)))
+            XCTAssertNil(language.pending)
+        }
     }
 }

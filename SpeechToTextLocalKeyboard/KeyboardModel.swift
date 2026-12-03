@@ -202,7 +202,7 @@ final class KeyboardModel: ObservableObject {
     func toggleLanguage() {
         notice = nil
         let now = Date()
-        let command = languageSync.toggle(liveSession: snapshot?.hasLiveSession(at: now) == true, now: now)
+        let command = languageSync.toggle(with: snapshot, now: now)
         let new = languageSync.language
         language = new
         store.update { $0.language = new }
@@ -388,7 +388,9 @@ final class KeyboardModel: ObservableObject {
         if message != machine.message {
             message = machine.message
         }
-        languageSync.sync(with: machine.snapshot, now: Date())
+        if let command = languageSync.sync(with: machine.snapshot, now: Date()) {
+            send(command)
+        }
         if language != languageSync.language {
             language = languageSync.language
         }
