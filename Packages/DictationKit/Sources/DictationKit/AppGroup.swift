@@ -47,6 +47,9 @@ public struct FlowPaths: Sendable, Equatable {
     /// App → keyboard: the session's state, written whole.
     public var snapshot: URL { root.appendingPathComponent("Flow/snapshot.json") }
 
+    /// App → Live Activity and Control Center control: the session with the microphone as it is (`DictationStatus`).
+    public var status: URL { root.appendingPathComponent("Flow/status.json") }
+
     public var history: URL { root.appendingPathComponent("History/history.tsv") }
 
     /// DEBUG builds: audio files the app can play as its microphone.

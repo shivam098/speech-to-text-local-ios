@@ -428,3 +428,80 @@ final class FlowURLTests: XCTestCase {
         XCTAssertNil(FlowURL.route(URL(string: "https://session/start")!))
     }
 }
+
+/// What the Live Activity and the Control Center control show: the microphone as the app checked it, not as the
+/// session's phase suggests, and off once the app stops renewing it.
+final class DictationStatusTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func snapshot(_ phase: FlowPhase, session: Bool = true, message: String? = nil) -> FlowSnapshot {
+        FlowSnapshot(
+            sessionID: session ? UUID() : nil, phase: phase, heartbeat: now,
+            sessionStartedAt: session ? now.addingTimeInterval(-60) : nil, message: message)
+    }
+
+    func testTheMicrophoneDecidesWhetherTheSessionShowsOn() {
+        let ready = DictationStatus(snapshot: snapshot(.ready), micOn: true, ending: false, now: now)
+        XCTAssertEqual(ready.display, .ready)
+        XCTAssertTrue(ready.isOn(at: now))
+        XCTAssertEqual(ready.title, "Mic on")
+
+        for phase in [FlowPhase.ready, .listening, .transcribing] {
+            let silent = DictationStatus(snapshot: snapshot(phase), micOn: false, ending: false, now: now)
+            XCTAssertEqual(silent.display, .paused, "\(phase) without the microphone")
+            XCTAssertFalse(silent.isOn(at: now))
+        }
+
+        let paused = DictationStatus(
+            snapshot: snapshot(.paused, message: "Paused: another app is using the microphone."), micOn: false,
+            ending: false, now: now)
+        XCTAssertFalse(paused.isOn)
+        XCTAssertEqual(paused.detail, "Paused: another app is using the microphone.")
+
+        let ending = DictationStatus(snapshot: snapshot(.transcribing), micOn: true, ending: true, now: now)
+        XCTAssertEqual(ending.display, .ending)
+        XCTAssertFalse(ending.isOn, "an ending session is off even while its last words come in")
+
+        let starting = DictationStatus(snapshot: snapshot(.starting), micOn: false, ending: false, now: now)
+        XCTAssertEqual(starting.display, .starting)
+        XCTAssertFalse(starting.isOn)
+
+        let pad = DictationStatus(snapshot: snapshot(.off, session: false), micOn: true, ending: false, now: now)
+        XCTAssertEqual(pad.display, .dictatingInApp)
+        XCTAssertFalse(pad.isOn, "the app's own dictation isn't a session to end")
+        XCTAssertEqual(DictationStatus(snapshot: snapshot(.off, session: false), micOn: false, ending: false, now: now).display, .off)
+    }
+
+    func testAStatusTheAppStoppedRenewingShowsOff() {
+        let on = DictationStatus(snapshot: snapshot(.listening), micOn: true, ending: false, now: now)
+        XCTAssertTrue(on.isOn(at: now.addingTimeInterval(DictationStatus.staleAfter)))
+        XCTAssertFalse(on.isOn(at: now.addingTimeInterval(DictationStatus.staleAfter + 1)))
+        XCTAssertTrue(on.isStale(at: now.addingTimeInterval(DictationStatus.staleAfter + 1)))
+        let off = DictationStatus(updatedAt: now)
+        XCTAssertFalse(off.isStale(at: now.addingTimeInterval(3600)), "off needs no renewing")
+    }
+
+    func testOnlyWhatIsShownCountsAsAChange() {
+        let status = DictationStatus(snapshot: snapshot(.ready), micOn: true, ending: false, now: now)
+        var renewed = status
+        renewed.updatedAt = now.addingTimeInterval(2)
+        XCTAssertTrue(renewed.showsSame(as: status))
+        var micOff = renewed
+        micOff.micOn = false
+        XCTAssertFalse(micOff.showsSame(as: status))
+        XCTAssertFalse(status.showsSame(as: nil))
+    }
+
+    func testTheStatusRoundTripsThroughTheAppGroup() throws {
+        let root = try scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = FlowPaths(root: root)
+        XCTAssertNil(DictationStatus.load(from: paths))
+        let status = DictationStatus(
+            snapshot: snapshot(.listening), micOn: true, ending: false, now: now.addingTimeInterval(0.25))
+        try status.write(to: paths)
+        XCTAssertEqual(DictationStatus.load(from: paths), status)
+        try Data("garbage".utf8).write(to: paths.status)
+        XCTAssertNil(DictationStatus.load(from: paths))
+    }
+}
