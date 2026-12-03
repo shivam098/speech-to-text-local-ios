@@ -35,6 +35,9 @@ scripts/make-test-audio.sh           # only for the tests: speech clips made wit
   slices: `ios-arm64` and `ios-arm64_x86_64-simulator`. The pins are also in `Engines/PINS`.
 - `fetch-models.sh` clones a model from the Mac apps' model folders when a copy there has the right SHA-256. Otherwise
   it downloads the model. Either way it verifies every file.
+- Both scripts are safe to run while another run is going, as when two builds start at once. Runs take turns on a lock
+  (`ModelCache/.lock`, `build/engines/.lock`) and work in folders of their own. Files are moved into place only once
+  verified, and `Engines/` only once complete.
 
 SwiftPM can't resolve the package until the engines are there.
 
@@ -127,7 +130,9 @@ public actor DictationEngine {
     public var loadedModelUsesGPU: Bool { get }              // added
     public func transcribeResult(samples: [Float], sampleRate: Double, options: TranscriptionOptions) async throws
         -> DictationResult                                   // added: text + phrases
-    public static func warmUp() async                        // added: ggml's one-time setup, ahead of the first load
+    public static func warmUp(allowGPU: Bool = true) async   // added: ggml's one-time setup; call while active
+    public static var isWarmedUp: Bool { get }               // added: ggml is set up in this process
+    public static var isGPUAvailable: Bool { get }           // added: ...with Metal (never in the Simulator)
     public static var engineVersions: [String: String] { get } // added: whisper.cpp, sherpa-onnx, onnxruntime
 }
 
@@ -155,16 +160,25 @@ public enum OfflineSpeechNotices { public static var files: [URL]; public static
 - `load` reads the model and the voice activity model from `modelsDirectory`. It throws `modelMissing(path)` when a
   file is missing or the wrong size, and `modelMissing(id)` for a model that isn't in the catalog.
   - Loading the loaded model again does nothing.
-  - `unload()` during a load makes that load throw `.cancelled`. A stream that's still running keeps its model until
-    it finishes.
-  - Loads take about 0.2–2 s; see Measurements. `DictationEngine.warmUp()` at launch does ggml's one-time setup ahead
-    of the first Hindi + English load.
+  - `unload()` during a load, or while a load waits for another, makes that load throw `.cancelled`, so it never
+    brings a model back. A stream that's still running keeps its model until it finishes.
+  - Loads take about 0.2–2 s; see Measurements.
+- **Call `DictationEngine.warmUp()` while the app is active,** as its scene becomes active (an app can be launched in
+  the background). ggml, the library under the Hindi + English models and the voice activity model (every model but
+  English live), is set up once per process, and that setup decides whether the process ever uses the GPU:
+  - `warmUp()`, or a first load with `allowGPU: true`, sets ggml up with Metal on an iPhone. Metal's setup compiles
+    ggml's shaders and commits a first GPU command buffer, which iOS doesn't allow in the background.
+  - A first load with `allowGPU: false` (from the background, say) or `warmUp(allowGPU: false)` sets ggml up for the
+    CPU only, and Metal is never touched in that process: its Hindi + English models run on the CPU until it ends.
+  - Later calls change nothing. `isWarmedUp` and `isGPUAvailable` tell which setup the process got.
+  - `warmUp()` also takes the setup's time off the first load.
 - Only the Hindi + English (Whisper) models can use the GPU (Metal); sherpa-onnx always runs on the CPU. iOS doesn't
   allow GPU work in the background, so pass `allowGPU: false` there, to `load` or in `TranscriptionOptions`. A model
-  loaded for the GPU is then loaded again for the CPU before it's used.
-- **In the Simulator, Whisper always runs on the CPU** and `loadedModelUsesGPU` is false. The Simulator's GPU is an
-  Apple2-family device without the SIMD-group operations ggml's kernels use, and its Metal driver traps on ggml's
-  model buffers. whisper.cpp's own iOS example uses the CPU in the Simulator too.
+  loaded for the GPU is then loaded again for the CPU before it's used. The GPU copy is let go first, so the two copies
+  (1.75 GB for the accurate model) aren't in memory together, unless a stream that's still running holds it.
+- **In the Simulator, Whisper always runs on the CPU,** `loadedModelUsesGPU` is false, and ggml never sets Metal up.
+  The Simulator's GPU is an Apple2-family device without the SIMD-group operations ggml's kernels use, and its Metal
+  driver traps on ggml's model buffers. whisper.cpp's own iOS example uses the CPU in the Simulator too.
 - Models use two thirds of the cores, from 2 to 8 threads. As on the Mac, Parakeet uses at most 4 and the live model 2.
 
 ### Transcribing a recording
@@ -186,12 +200,18 @@ Call `accept(_:sampleRate:)` from the audio tap. It copies the samples and wakes
   - Each phrase is transcribed once at final quality and appended to `finishedPhrases`.
   - The current phrase is read again every 0.5 s of speech for `partialText`.
   - `finish()` only reads the last phrase.
+  - A phrase longer than the model reads at once (14 s for Whisper, as when audio queued up while the model was busy)
+    is cut at pauses and read in pieces, as `transcribe` cuts a recording. It's kept only once every piece is read.
 - **With `liveTyping` off,** `partialText` is for display only, and `finish()` reads the whole recording again.
 - **Hindi + English accurate** always works the second way. While you speak, `partialText` shows the fast Hindi + English
   model's reading when that model is installed in the same folder, and nothing otherwise.
-- `maxSeconds` stops taking audio and sets `reachedTimeLimit`; finish the dictation then.
-- `cancel()` (from any thread) or cancelling the task that called `finish()` throws `.cancelled` from `finish()`.
-  Calling `finish()` again returns the same text.
+- `maxSeconds` stops taking audio and sets `reachedTimeLimit`; finish the dictation then. Zero or less, or `.infinity`,
+  is no limit.
+- A sample rate `accept` can't use (below 1 kHz, not finite, or one the converter rejects) fails the dictation:
+  `finish()` throws `.engineFailure`, and later audio is dropped. No audio is lost without `finish()` saying so.
+- `cancel()` (from any thread), or cancelling the task that called `finish()` before the text is ready, cancels the
+  dictation: `finish()` throws `.cancelled`, and the stream lets go of its model and audio. Calling `finish()` again
+  returns the same text, or throws the same error.
 
 ### Text
 
@@ -212,8 +232,9 @@ Call `accept(_:sampleRate:)` from the audio tap. It copies the samples and wakes
 ## Measurements
 
 These come from the test suite in the iOS 26.5 Simulator on an Apple M1 Max (8 performance and 2 efficiency cores).
-- **The Mac was heavily loaded.** Other work (a Blender render and builds) held its load average at 650–790, so
-  every number is slower than an idle Mac would give. An iPhone will differ again.
+- **The Mac was busy.** Other work held its load average between 14 and 177 during the run, so the numbers are
+  somewhat slower than an idle Mac would give. An iPhone will differ again. (An earlier run, at a load average of
+  650–790, was up to twice as slow.)
 - Whisper ran on the CPU, since the Simulator never uses Metal.
 - The real-time factor (RTF) is processing time ÷ audio length: 0.1 is ten times faster than real time.
 - "Wait at the end" is how long `finish()` takes after the last audio. The stream is fed in 0.1 s pieces and catches up
@@ -221,16 +242,20 @@ These come from the test suite in the iOS 26.5 Simulator on an Apple M1 Max (8 p
 
 | Model | Load | RTF, 4.2 s sentence | RTF, 38.5 s talk with pauses | RTF, 48 kHz input | Wait at the end, stream |
 |---|---|---|---|---|---|
-| English (Parakeet 110M) | 0.78 s | 0.041 | 0.030 | 0.045 | 0.08 s (38.5 s talk); 0.76 s without live typing |
-| English, live (Kroko) | 2.0 s | 0.061 | 0.039 | 0.065 | 0.09 s (38.5 s talk) |
-| English, accurate (Parakeet 0.6B) | 2.1 s | 0.138 | 0.071 | 0.084 | — |
-| Hindi + English (Whisper Swift), CPU | 0.15 s | 0.30 on a 6.8 s Hindi sentence | — | — | 1.5 s (6.8 s sentence) |
-| Hindi + English, accurate (Whisper Apex), CPU | 2.0 s | 4.9 on a 6.8 s Hindi sentence | — | — | 29 s (6.8 s sentence) |
+| English (Parakeet 110M) | 0.74 s | 0.027 | 0.026 | 0.092 | 0.05 s (38.5 s talk); 0.61 s without live typing |
+| English, live (Kroko) | 1.4 s | 0.037 | 0.026 | 0.040 | 0.07 s (38.5 s talk) |
+| English, accurate (Parakeet 0.6B) | 1.9 s | 0.135 | 0.070 | 0.067 | — |
+| Hindi + English (Whisper Swift), CPU | 0.15 s | 0.18 on a 6.8 s Hindi sentence | — | — | 0.98 s (6.8 s sentence) |
+| Hindi + English, accurate (Whisper Apex), CPU | 1.4 s | 4.4 on a 6.8 s Hindi sentence | — | — | 17 s (6.8 s sentence) |
 
 - Each load is that model's first in the test run, with its files already in the file cache from earlier runs. A cold
-  read of the 0.6B model from disk once took 23 s under the same load.
+  read of the 0.6B model from disk once took 23 s under heavy load.
+- ggml's setup is in none of these loads (the first test does it). Without Metal, as in the Simulator, it takes under
+  0.02 s. Before ggml was kept off Metal in the Simulator, its Metal setup there compiled 35 shader libraries, which
+  took 18 s.
 - With live typing, the fast models have already read every phrase a pause ended, so the wait at the end covers only
   the last phrase.
+- Cancelling the task that waits for `finish()`, while English accurate reads the 38.5 s talk, ended it in 0.17 s.
 
 ## Tests
 
@@ -250,6 +275,8 @@ What the tests cover:
 - every model on speech from `say`: English through the three English models (word error rate), and Hindi (Lekha)
   through both Hindi + English models (Roman letters only, keywords)
 - vocabulary, spoken commands, streaming partials, live typing, cancelling, time limits and sample rates
+- loads racing `unload()`, the GPU copy let go before the CPU copy loads, long live phrases read in pieces, and
+  ggml's one-time setup (no Metal in the Simulator)
 
 They read the models from `ModelCache/` (or `OFFLINE_SPEECH_MODELS`) and the clips from `Tests/Audio/`. Without them a
 test is skipped, unless `OFFLINE_SPEECH_REQUIRE_MODELS=1`; the `TEST_RUNNER_` prefix passes it into the Simulator.
@@ -261,6 +288,10 @@ ggml's logs, such as which backend a model got.
 - **Metal on the iPhone is untested.** The Simulator runs Whisper on the CPU, and no iPhone was connected, so the
   Hindi + English models haven't run on Metal yet (the default in the foreground). Try them on an iPhone first.
   `allowGPU: false` is the fallback.
+- **A process that first uses ggml in the background stays on the CPU.** If the app is launched in the background
+  (by the keyboard, say) and loads a model with `allowGPU: false` before `warmUp()` runs in the foreground, ggml is set
+  up without Metal, and the Hindi + English models run on the CPU until iOS ends the process. ggml can't add Metal
+  later.
 - **Hindi + English accurate is slow on the CPU.** In the background it can only use the CPU. In the Simulator it is
   several times slower than real time (see Measurements). The device slice of whisper.cpp's release is built for every
   arm64 iPhone, without the dot-product instructions the Simulator slice uses.

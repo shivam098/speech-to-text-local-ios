@@ -21,7 +21,7 @@ public struct TranscriptionOptions: Sendable, Equatable {
     public var allowGPU: Bool
 
     /// The longest dictation in seconds: `transcribe` throws `DictationError.tooLong` for longer audio, and a stream
-    /// ignores audio past it (see `DictationStream.reachedTimeLimit`). Zero or less: no limit.
+    /// ignores audio past it (see `DictationStream.reachedTimeLimit`). Zero or less, or `.infinity`: no limit.
     public var maxSeconds: Double
 
     /// With `smartFormatting`: drop "um", "uh" and the like (the Mac's `removeFillerWords`, on by default).

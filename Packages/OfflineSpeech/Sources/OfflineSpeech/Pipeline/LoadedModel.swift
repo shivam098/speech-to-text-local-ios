@@ -51,7 +51,7 @@ final class LoadedModel: @unchecked Sendable {
     /// stream; see `previewModel()`).
     private var preview: LoadedModel??
 
-    private init(
+    init(
         spec: ModelSpec, directory: URL, recognizer: Recognizer, detector: SpeechDetector?, threads: Int, usesGPU: Bool
     ) {
         self.spec = spec
@@ -68,15 +68,11 @@ final class LoadedModel: @unchecked Sendable {
     }
 
     /// Whether `spec` runs on the GPU (Metal) when the caller allows it: Whisper models only (sherpa-onnx runs on the
-    /// CPU), and never in the Simulator. Its GPU is an Apple2-family device without the SIMD-group operations ggml's
-    /// kernels use, and its Metal driver traps on ggml's model buffers; whisper.cpp's iOS example uses the CPU there
-    /// too.
+    /// CPU), in a process whose ggml setup has Metal or is still to come (see `Ggml`), and never in the Simulator. Its
+    /// GPU is an Apple2-family device without the SIMD-group operations ggml's kernels use, and its Metal driver traps
+    /// on ggml's model buffers; whisper.cpp's iOS example uses the CPU there too.
     static func usesGPU(_ spec: ModelSpec, allowGPU: Bool) -> Bool {
-        #if targetEnvironment(simulator)
-        return false
-        #else
-        return allowGPU && spec.engine == .whisper
-        #endif
+        allowGPU && spec.engine == .whisper && Ggml.platformRunsMetal && Ggml.metal != false
     }
 
     /// Speech queue: loads `spec` from `directory`. Throws `DictationError.modelMissing` when a file is missing or has
@@ -88,6 +84,12 @@ final class LoadedModel: @unchecked Sendable {
         }
 
         do {
+            // ggml's setup for the Whisper model or the voice activity model, if this process hasn't had it: with Metal
+            // only when the caller allows the GPU, so a load for the CPU never touches Metal.
+            if spec.engine != .streaming {
+                Ggml.wait(metal: useGPU)
+            }
+
             let gpu = usesGPU(spec, allowGPU: useGPU)
             let recognizer: Recognizer
             switch spec.engine {

@@ -4,7 +4,8 @@
 # A file is cloned from a local copy when one with the right SHA-256 is on this Mac (the Mac apps' model folders),
 # and downloaded from the URL in models.tsv otherwise. A verified file is recorded in <cache>/.verified (its path,
 # SHA-256, size and modification time to the nanosecond), so later runs check only its size and time instead of
-# hashing it again.
+# hashing it again. Runs take turns with a cache (<cache>/.lock: one waits while another, two builds at once say,
+# finishes), and each makes its files in a folder of its own in the cache, moving them into place once verified.
 #
 # Usage: scripts/fetch-models.sh [all | small | <model id>...]
 #   all     every model (default): English, English live, English accurate, Hindi + English, Hindi + English accurate
@@ -64,6 +65,34 @@ rows=$(awk -F'\t' -v set="$want_set" -v ids="$want_ids" '
 [ -n "$rows" ] || fail "nothing to fetch"
 
 mkdir -p "$cache"
+
+# One run at a time per cache: the lock on file descriptor 9 is held until the script exits. (lockf on a descriptor
+# fails with 75, EX_TEMPFAIL, when another process holds the lock, and with 64 where it can't take a descriptor.)
+exec 9>>"$cache/.lock"
+lock_status=127
+if command -v lockf >/dev/null 2>&1; then
+    lock_status=0
+    lockf -s -t 0 9 2>/dev/null || lock_status=$?
+    if [ "$lock_status" = 75 ]; then
+        say "waiting for another fetch-models.sh run with $cache to finish"
+        lock_status=0
+        lockf -s 9 2>/dev/null || lock_status=$?
+    fi
+fi
+
+if [ "$lock_status" = 0 ]; then
+    # What runs that were stopped left behind.
+    rm -rf "$cache"/.staging.*
+else
+    say "warning: couldn't lock $cache/.lock (lockf: $lock_status), so another run may use the cache at the same time"
+fi
+
+staging="$cache/.staging.$$"
+rm -rf "$staging"
+mkdir "$staging"
+trap 'rm -rf "$staging"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 touch "$stamp"
 
 is_stamped() { # path sha size mtime
@@ -74,8 +103,8 @@ record() { # path sha file
     local others
     others=$(awk -F'\t' -v path="$1" '$1 != path' "$stamp")
     { [ -n "$others" ] && printf '%s\n' "$others"; printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$(size_of "$3")" "$(mtime_of "$3")"; } \
-        >"$stamp.new"
-    mv "$stamp.new" "$stamp"
+        >"$staging/verified"
+    mv -f "$staging/verified" "$stamp"
 }
 
 # A copy of `path` with the right size and SHA-256 in one of the local folders, if any.
@@ -114,7 +143,7 @@ while IFS=$'\t' read -r id set path sha bytes url; do
     fi
 
     mkdir -p "$(dirname "$file")"
-    part="$file.part"
+    part="$staging/part"
     rm -f "$part"
     if source=$(local_copy "$path" "$sha" "$bytes"); then
         cp -c -p "$source" "$part" 2>/dev/null || cp -p "$source" "$part"

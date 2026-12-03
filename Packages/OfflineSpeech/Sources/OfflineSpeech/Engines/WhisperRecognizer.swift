@@ -51,17 +51,18 @@ final class WhisperRecognizer: Recognizer, @unchecked Sendable {
     private let aborted = Flag()
     private var closed = false
 
-    /// Loads a Whisper model (a ggml file). Waits for ggml's warm-up first (`DictationEngine.warmUp()`), starting it if
-    /// nothing has, so the first whisper.cpp object in a process takes seconds longer unless the warm-up has run: ggml
-    /// compiles its Metal shaders then.
+    /// Loads a Whisper model (a ggml file). Waits for ggml's setup first (`Ggml`, `DictationEngine.warmUp(allowGPU:)`),
+    /// starting it if nothing has (with Metal only when `useGPU`), so the first whisper.cpp object in a process takes
+    /// longer unless the warm-up has run: with Metal, ggml compiles its shaders then.
     init(modelPath: String, options: RecognizerOptions = RecognizerOptions(), useGPU: Bool = true) throws {
         guard Files.isFile(modelPath) else { throw SpeechError.notFound("Speech model not found.", modelPath) }
-        Ggml.wait()
+        Ggml.wait(metal: useGPU)
         _ = quietWhisperLogs
 
         // Whisper.net's defaults: the GPU (Metal) unless the caller can't use it, without flash attention.
+        let gpu = useGPU && Ggml.metal == true
         var params = whisper_context_default_params()
-        params.use_gpu = useGPU
+        params.use_gpu = gpu
         params.flash_attn = false
         guard let context = whisper_init_from_file_with_params_no_state(modelPath, params) else {
             throw SpeechError.invalidData("Failed to load the whisper model.")
@@ -69,10 +70,10 @@ final class WhisperRecognizer: Recognizer, @unchecked Sendable {
 
         self.options = options
         self.context = context
-        self.usesGPU = useGPU
+        usesGPU = gpu
     }
 
-    /// Whether the model was loaded for the GPU (Metal).
+    /// Whether the model was loaded for the GPU (Metal): asked for, and ggml has a Metal device.
     let usesGPU: Bool
 
     deinit {

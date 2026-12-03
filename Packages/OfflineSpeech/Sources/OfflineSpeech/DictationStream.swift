@@ -26,6 +26,8 @@ public final class DictationStream: @unchecked Sendable {
     private let job = Flag()
     private let wake: DispatchSourceUserDataOr
 
+    private typealias Outcome = Result<DictationResult, DictationError>
+
     /// What `accept`, `cancel` and the getters share with the speech queue.
     private struct Shared {
         var incoming: [(samples: [Float], rate: Double)] = []
@@ -33,8 +35,14 @@ public final class DictationStream: @unchecked Sendable {
         var reachedLimit = false
         var closed = false
         var cancelled = false
-        var badInput: DictationError?
-        var final: DictationResult?
+
+        /// The first thing wrong with the audio coming in (a sample rate it can't take or convert), which `finish()`
+        /// throws: audio is dropped from then on.
+        var failure: DictationError?
+
+        /// What `finish()` returns, once decided: by the first `finish()` to end, or `.cancelled` by a `cancel()`
+        /// before it ends. Never changes after.
+        var outcome: Outcome?
         var partialText = ""
         var finishedPhrases: [String] = []
         var currentPhrase = ""
@@ -55,7 +63,9 @@ public final class DictationStream: @unchecked Sendable {
     private var previewFailed = false
     private var live = false
     private var shown: (phrases: Int, current: String)?
-    private var result: Result<DictationResult, DictationError>?
+
+    /// `close()` has run: the stream takes no more audio.
+    private var ended = false
 
     /// A pause this long ends a phrase while you speak (the Mac's `phrasePauseMs`).
     private static let phrasePauseMs = 700
@@ -82,29 +92,30 @@ public final class DictationStream: @unchecked Sendable {
 
     /// Adds recorded audio: mono, at any sample rate (16 kHz needs no conversion). Safe to call from the audio thread:
     /// it only copies the samples and wakes the speech queue. Audio past `TranscriptionOptions.maxSeconds` is dropped
-    /// (`reachedTimeLimit` turns true), and so is audio after `finish()` or `cancel()`.
+    /// (`reachedTimeLimit` turns true), and so is audio after `finish()` or `cancel()`. A sample rate that can't be
+    /// used (under 1 kHz, or one the converter rejects) fails the dictation: `finish()` throws
+    /// `DictationError.engineFailure`, and audio is dropped from then on.
     public func accept(_ samples: [Float], sampleRate: Double) {
         guard !samples.isEmpty else { return }
         let limit = maxSeconds
         let added = shared.withLock { state -> Bool in
-            if state.closed || state.reachedLimit {
+            if state.closed || state.reachedLimit || state.failure != nil {
                 return false
             }
 
             guard sampleRate.isFinite, sampleRate >= 1000 else {
-                if state.badInput == nil {
-                    state.badInput = .engineFailure("Unsupported sample rate: \(sampleRate) Hz.")
-                }
-
+                state.failure = .engineFailure("Unsupported sample rate: \(sampleRate) Hz.")
                 return false
             }
 
             var chunk = samples
             if let limit {
-                let room = Int(((limit - state.seconds) * sampleRate).rounded(.down))
-                if room < chunk.count {
+                // In seconds, as a limit can be too big for a sample count (`.infinity`).
+                let room = limit - state.seconds
+                if Double(chunk.count) / sampleRate > room {
                     state.reachedLimit = true
-                    chunk = Array(chunk.prefix(max(room, 0)))
+                    let fits = min((max(room, 0) * sampleRate).rounded(.down), Double(chunk.count))
+                    chunk = Array(chunk.prefix(Int(fits)))
                 }
             }
 
@@ -143,35 +154,40 @@ public final class DictationStream: @unchecked Sendable {
     public var recordedSeconds: Double { shared.withLock { $0.seconds } }
 
     /// Stops taking audio and returns the final text (see `TranscriptionOptions.smartFormatting`); calling it again
-    /// returns the same text. Throws `DictationError.cancelled` after `cancel()`, or when the calling task is cancelled
-    /// (which cancels the dictation).
+    /// returns the same text, or throws the same error. Throws `DictationError.cancelled` after `cancel()`, or when the
+    /// calling task is cancelled before the text is ready, which cancels the dictation (and frees what it holds) as
+    /// `cancel()` does.
     public func finish() async throws -> String {
         try await finishResult().text
     }
 
     /// `finish()`, with the phrases the text was made from.
     public func finishResult() async throws -> DictationResult {
-        let state = shared.withLock { state -> (final: DictationResult?, cancelled: Bool) in
+        let decided = shared.withLock { state -> Outcome? in
             state.closed = true
-            return (state.final, state.cancelled)
+            return state.outcome ?? (state.cancelled ? .failure(.cancelled) : nil)
         }
 
-        if let final = state.final {
-            return final
+        if let decided {
+            return try decided.get()
         }
 
-        if state.cancelled {
-            throw DictationError.cancelled
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Outcome, Never>) in
+                speech.queue.async { [self] in continuation.resume(returning: finishOnQueue()) }
+            }
+        } onCancel: { [self] in
+            cancel()
         }
 
-        return try await speech.run(cancel: job) { [self] in try finishOnQueue() }
+        return try outcome.get()
     }
 
     /// Stops the dictation and frees what it holds; a `finish()` still working throws `DictationError.cancelled`. Does
-    /// nothing once `finish()` has returned. Safe from any thread.
+    /// nothing once `finish()` has its result. Safe from any thread.
     public func cancel() {
         let first = shared.withLock { state -> Bool in
-            if state.cancelled || state.final != nil {
+            if state.cancelled || state.outcome != nil {
                 return false
             }
 
@@ -183,13 +199,7 @@ public final class DictationStream: @unchecked Sendable {
 
         guard first else { return }
         job.set(true)
-        speech.queue.async { [self] in
-            if result == nil {
-                result = .failure(.cancelled)
-            }
-
-            close()
-        }
+        speech.queue.async { [self] in close() }
     }
 
     // MARK: Speech queue
@@ -231,6 +241,7 @@ public final class DictationStream: @unchecked Sendable {
             detect: { audio in try loaded.detect(audio) },
             sampleRate: Decoding.sampleRate,
             phrasePauseMs: live ? Self.phrasePauseMs : nil,
+            maxCommitSamples: loaded.spec.maxPieceSamples,
             commit: commit)
     }
 
@@ -241,21 +252,37 @@ public final class DictationStream: @unchecked Sendable {
 
     /// Takes the new audio and updates the text so far.
     private func pump() {
-        guard opened, result == nil, !job.isSet else { return }
+        guard opened, !ended, !job.isSet else { return }
+        let fresh: [Float]
         do {
-            let fresh = try drain(flush: false)
-            if let session {
-                feed(session, fresh)
-                return
+            fresh = try drain(flush: false)
+        } catch {
+            // Audio was lost: the dictation has failed.
+            let failure = DictationError.from(error)
+            shared.withLock { state in
+                if state.failure == nil {
+                    state.failure = failure
+                }
+
+                state.incoming = []
             }
 
-            audio += fresh
-            if let preview, !previewFailed {
+            return
+        }
+
+        if let session {
+            feed(session, fresh)
+            return
+        }
+
+        audio += fresh
+        if let preview, !previewFailed {
+            do {
                 try reread(preview)
+            } catch {
+                // Only the text so far suffers: `finish` reads the rest of the audio again and reports what fails then.
+                previewFailed = true
             }
-        } catch {
-            // Only the text so far suffers: `finish` reads the rest of the audio again and reports what fails then.
-            previewFailed = true
         }
     }
 
@@ -338,27 +365,33 @@ public final class DictationStream: @unchecked Sendable {
         }
     }
 
-    private func finishOnQueue() throws -> DictationResult {
-        if result == nil {
-            do {
-                let value = try finalResult()
-                result = .success(value)
-                shared.withLock { $0.final = value }
-            } catch {
-                result = .failure(job.isSet ? .cancelled : DictationError.from(error))
-            }
-
-            close()
+    /// The final text, read once: what a `finish()` or `cancel()` before this one decided, else the rest of the audio
+    /// read now, unless `cancel()` comes first. Frees what the stream holds either way.
+    private func finishOnQueue() -> Outcome {
+        defer { close() }
+        if let decided = shared.withLock({ $0.outcome ?? ($0.cancelled ? .failure(.cancelled) : nil) }) {
+            return decided
         }
 
-        return try result!.get()
+        let result: Outcome
+        do {
+            result = .success(try finalResult())
+        } catch {
+            result = .failure(job.isSet ? .cancelled : DictationError.from(error))
+        }
+
+        return shared.withLock { state in
+            let outcome = state.outcome ?? (state.cancelled ? .failure(.cancelled) : result)
+            state.outcome = outcome
+            return outcome
+        }
     }
 
     /// Every phrase: those already final, then the rest of the audio, read once by the model itself.
     private func finalResult() throws -> DictationResult {
         guard let loaded else { throw DictationError.cancelled }
-        if let badInput = shared.withLock({ $0.badInput }) {
-            throw badInput
+        if let failure = shared.withLock({ $0.failure }) {
+            throw failure
         }
 
         let fresh = try drain(flush: true)
@@ -395,6 +428,7 @@ public final class DictationStream: @unchecked Sendable {
 
     /// Frees the audio, the session, the re-reading and this stream's hold on the model.
     private func close() {
+        ended = true
         wake.cancel()
         session?.close()
         session = nil
