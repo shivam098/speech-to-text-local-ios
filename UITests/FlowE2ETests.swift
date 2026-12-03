@@ -161,7 +161,7 @@ final class FlowE2ETests: XCTestCase {
     }
 
     /// The keyboard's other keys in Contacts: ✕ throws a dictation away, undo takes the last one out, the clock key
-    /// types one from History again, and delete and space type.
+    /// types one from History again, delete and space type, and undo goes once the cursor moves.
     func test7CancelUndoHistoryAndKeys() throws {
         launchApp(audio: env["E2E_AUDIO_EN"])
         startSession()
@@ -207,6 +207,16 @@ final class FlowE2ETests: XCTestCase {
         contacts.buttons["kb.space"].tap()
         XCTAssertTrue(waitUntil { self.typed(field) == String(before.dropLast()) + " " }, "space: \(typed(field))")
         screenshot("16-keyboard-keys")
+
+        // The cursor moved (a tap in the text): what was typed can't be shown to be where it was, so no undo.
+        contacts.buttons["kb.history"].tap()
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        item.tap()
+        XCTAssertTrue(waitUntil { undo.isEnabled }, "no undo for the History item")
+        let all = typed(field)
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+        XCTAssertTrue(waitUntil { !undo.isEnabled }, "undo outlived the cursor moving")
+        XCTAssertEqual(typed(field), all)
     }
 
     /// The in-app dictation pad, which records without a session.

@@ -42,6 +42,11 @@ final class KeyboardViewController: UIInputViewController {
         model.textChanged(self)
     }
 
+    override func selectionDidChange(_ textInput: UITextInput?) {
+        super.selectionDidChange(textInput)
+        model.textChanged(self)
+    }
+
     /// The text box this keyboard types into: a dictation's text is typed only into the box it was started in.
     var hostID: String { textDocumentProxy.documentIdentifier.uuidString }
 

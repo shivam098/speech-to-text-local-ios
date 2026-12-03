@@ -64,9 +64,14 @@ final class DictationTextTests: XCTestCase {
         XCTAssertEqual(typing.typed, " The build is green and the tests pass.", "typed holds all of it, for undo")
     }
 
-    private func typed(_ text: String, before: String?, after: String? = nil, in host: String = "doc") -> TypedText {
+    /// `text` typed where the text box reported `before` and `after`; it then reports `nowBefore` (`before` + `text`
+    /// unless given) and `nowAfter` (`after` unless given).
+    private func typed(
+        _ text: String, before: String?, after: String? = nil, nowBefore: String? = nil, nowAfter: String? = nil,
+        in host: String = "doc"
+    ) -> TypedText {
         var typed = TypedText(hostID: host, before: before, after: after)
-        typed.append(text)
+        typed.append(text, before: nowBefore ?? (before ?? "") + text, after: nowAfter ?? after)
         return typed
     }
 
@@ -80,19 +85,20 @@ final class DictationTextTests: XCTestCase {
 
         // Typed in two steps (live typing), in the middle of the text.
         var live = TypedText(hostID: "doc", before: "Dear Sam, ", after: " Best, Ana")
-        live.append("Thanks for")
-        live.append(" the update.")
+        live.append("Thanks for", before: "Dear Sam, Thanks for", after: " Best, Ana")
+        live.check(hostID: "doc", before: "Dear Sam, Thanks for", after: " Best, Ana")
+        live.append(" the update.", before: "Dear Sam, Thanks for the update.", after: " Best, Ana")
         XCTAssertEqual(
             live.deleteCount(hostID: "doc", before: "Dear Sam, Thanks for the update.", after: " Best, Ana"), 22)
 
-        // Text boxes that report only part of the text: the last characters, or the current line.
+        // Text boxes that report only part of the text (the last characters, the current line) are compared with what
+        // they reported right after the insert.
         let long = String(repeating: "word ", count: 40)
         XCTAssertEqual(
-            typed("Done.", before: long).deleteCount(hostID: "doc", before: "word word Done.", after: nil), 5)
+            typed("Done.", before: long, nowBefore: "word word Done.")
+                .deleteCount(hostID: "doc", before: "word word Done.", after: nil), 5)
         XCTAssertEqual(
-            typed("Done.", before: "word word ").deleteCount(hostID: "doc", before: long + "Done.", after: nil), 5)
-        XCTAssertEqual(
-            typed(" More.", before: "Line two.", after: "\nLine three.")
+            typed(" More.", before: "Line two.", after: "\nLine three.", nowAfter: "\nLine")
                 .deleteCount(hostID: "doc", before: "Line two. More.", after: "\nLine"), 6)
     }
 
@@ -108,18 +114,39 @@ final class DictationTextTests: XCTestCase {
             hello.deleteCount(hostID: "doc", before: "Intro: Hello there.", after: nil),
             "the cursor is after the same words somewhere else")
         XCTAssertNil(
-            typed("Hi.", before: nil).deleteCount(hostID: "doc", before: "Note Hi.", after: nil),
-            "typed at the start of the text, which now has text before it")
-        XCTAssertNil(
-            typed("Hi.", before: "Note ").deleteCount(hostID: "doc", before: "Hi.", after: nil),
-            "nothing left to show the text before is the same")
+            hello.deleteCount(hostID: "doc", before: "Hello there.", after: nil), "only an exact read counts")
 
         // Only the end of what was typed is seen (the text box reports the current line): it can't be verified.
         XCTAssertNil(
-            typed("First line.\nSecond line.", before: nil).deleteCount(hostID: "doc", before: "Second line.", after: nil))
-        XCTAssertNil(
-            typed("Hello there. I agree.", before: "").deleteCount(hostID: "doc", before: "agree.", after: nil))
+            typed("First line.\nSecond line.", before: nil, nowBefore: "Second line.")
+                .deleteCount(hostID: "doc", before: "Second line.", after: nil))
         XCTAssertNil(TypedText(hostID: "doc", before: "x", after: nil).deleteCount(hostID: "doc", before: "x", after: nil))
+
+        var moved = hello
+        moved.invalidate()
+        XCTAssertNil(moved.deleteCount(hostID: "doc", before: "Note: Hello there.", after: nil), "the cursor moved")
+    }
+
+    /// In repeated text the same words are before the cursor in more than one place. Once the cursor moved, nothing is
+    /// taken back, even back where it reads the same; nor is live typing that went on somewhere else.
+    func testRepeatedTextIsNeverTakenBackFromAnotherPlace() {
+        var go = typed(" go", before: "go go")
+        XCTAssertEqual(go.deleteCount(hostID: "doc", before: "go go go", after: nil), 3)
+        XCTAssertNil(go.deleteCount(hostID: "doc", before: "go go", after: " go"), "the cursor before the last go")
+        go.invalidate()
+        XCTAssertNil(go.deleteCount(hostID: "doc", before: "go go go", after: nil), "moved away and back")
+
+        var live = TypedText(hostID: "doc", before: "go go go go", after: nil)
+        live.append(" go", before: "go go go go go", after: nil)
+        live.check(hostID: "doc", before: "go go go", after: " go go")
+        live.append(" go", before: "go go go go", after: " go go")
+        XCTAssertTrue(live.isInvalidated)
+        XCTAssertNil(live.deleteCount(hostID: "doc", before: "go go go go", after: " go go"), "typed in two places")
+
+        var elsewhere = TypedText(hostID: "doc", before: "go", after: nil)
+        elsewhere.append(" go", before: "go go", after: nil)
+        elsewhere.check(hostID: "other", before: "go go", after: nil)
+        XCTAssertTrue(elsewhere.isInvalidated, "another text box that reads the same")
     }
 
     func testDeleteRepeatsFasterTheLongerItIsHeld() {

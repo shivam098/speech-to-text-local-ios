@@ -41,8 +41,12 @@ final class KeyboardModel: ObservableObject {
     private var isAttached = false
     /// The keyboard's own dictation, typed as it's spoken: what was typed, and where.
     private var typing: (requestID: UUID, live: LiveTyping, typed: TypedText?)?
-    /// The last text typed here (a dictation, or one from History), for undo.
+    /// The last text typed here (a dictation, or one from History), for undo; nil once it can't be shown to be where
+    /// it was typed.
     private var lastInsert: TypedText?
+    /// The keyboard is typing or deleting through the proxy: text and selection changes iOS reports meanwhile are its
+    /// own.
+    private var editing = false
     /// Keyboard results typed or dismissed (or cancelled with ✕) by any keyboard (`SettingsStore.handledResults`,
     /// shared by keyboard processes): never offered again. Showing one as a chip settles nothing.
     private var settledResults: Set<UUID>
@@ -110,15 +114,20 @@ final class KeyboardModel: ObservableObject {
         observation?.cancel()
         observation = nil
         stopDeleteRepeat()
+        // Put away, the keyboard doesn't see the cursor move: nothing typed so far is taken back.
+        invalidateTyped()
     }
 
-    /// The text box changed (another field, or the cursor moved).
+    /// iOS says the text or the selection changed: another text box, or the cursor moved or the text changed in this
+    /// one. Not for the keyboard's own typing, which iOS doesn't report (and `editing` covers).
     func textChanged(_ controller: KeyboardViewController) {
         guard self.controller === controller else { return }
         refreshKeys()
+        if !editing {
+            invalidateTyped()
+        }
+
         if controller.hostID != machine.hostID {
-            lastInsert = nil
-            syncUndo()
             let full = controller.hasFullAccess
             snapshot = full ? mailbox.readSnapshot() : nil
             run(machine.handle(
@@ -202,22 +211,19 @@ final class KeyboardModel: ObservableObject {
 
     func space() {
         notice = nil
-        lastInsert = nil
+        invalidateTyped()
         proxy?.insertText(" ")
-        syncUndo()
     }
 
     func returnKey() {
         notice = nil
-        lastInsert = nil
+        invalidateTyped()
         proxy?.insertText("\n")
-        syncUndo()
     }
 
     func deleteDown() {
         notice = nil
-        lastInsert = nil
-        syncUndo()
+        invalidateTyped()
         proxy?.deleteBackward()
         deleteRepeats = 0
         deleteTimer?.invalidate()
@@ -439,7 +445,7 @@ final class KeyboardModel: ObservableObject {
             textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
         var typed = own?.typed
         type(live.finish(result.phrases), noting: &typed)
-        lastInsert = typed
+        lastInsert = typed?.isInvalidated == false ? typed : nil
         settled(result.requestID, .inserted)
         notifyHaptic(.success)
     }
@@ -456,22 +462,42 @@ final class KeyboardModel: ObservableObject {
 
         guard let typing, typing.requestID == requestID, let typed = typing.typed else { return }
         if !takeBack(typed) {
-            notice = "The text around the cursor changed, so the words already typed were left."
+            notice = "The cursor moved or the text changed, so the words already typed were left."
         }
     }
 
-    /// Types `text` at the cursor. `typed` notes it, and where it went (the first time), so it can be taken back.
+    /// Types `text` at the cursor. `typed` notes it, and where it left the cursor, so it can be taken back; more typed
+    /// into it must go where the last insert left the cursor, or none of it is.
     private func type(_ text: String, noting typed: inout TypedText?) {
         guard !text.isEmpty, let controller else { return }
         let proxy = controller.textDocumentProxy
+        let before = proxy.documentContextBeforeInput
+        let after = proxy.documentContextAfterInput
         if typed == nil {
-            typed = TypedText(
-                hostID: controller.hostID, before: proxy.documentContextBeforeInput,
-                after: proxy.documentContextAfterInput)
+            typed = TypedText(hostID: controller.hostID, before: before, after: after)
+        } else {
+            typed?.check(hostID: controller.hostID, before: before, after: after)
         }
 
-        proxy.insertText(text)
-        typed?.append(text)
+        edit { proxy.insertText(text) }
+        typed?.append(text, before: proxy.documentContextBeforeInput, after: proxy.documentContextAfterInput)
+    }
+
+    /// The keyboard's own typing: what iOS reports meanwhile isn't somebody else's.
+    private func edit(_ change: () -> Void) {
+        editing = true
+        defer { editing = false }
+        change()
+    }
+
+    /// Something other than the keyboard's own typing may have moved the cursor or changed the text: undo and ✕ take
+    /// nothing typed before now back.
+    private func invalidateTyped() {
+        typing?.typed?.invalidate()
+        if lastInsert != nil {
+            lastInsert = nil
+            syncUndo()
+        }
     }
 
     /// Deletes typed text if it's still right before the cursor, in the text box and place it was typed.
@@ -481,8 +507,10 @@ final class KeyboardModel: ObservableObject {
         guard let count = typed.deleteCount(
             hostID: controller.hostID, before: proxy.documentContextBeforeInput, after: proxy.documentContextAfterInput)
         else { return false }
-        for _ in 0..<count {
-            proxy.deleteBackward()
+        edit {
+            for _ in 0..<count {
+                proxy.deleteBackward()
+            }
         }
 
         return true

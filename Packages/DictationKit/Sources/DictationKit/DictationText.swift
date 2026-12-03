@@ -56,52 +56,59 @@ public enum DictationText {
     }
 }
 
-/// Text the keyboard typed, and where: the text box, and the text on either side of the cursor just before the first
-/// character went in. Taking it back (undo, and ✕ after live typing) checks all of that again, so only this text is
-/// ever deleted: when the text box, the cursor or the text around it changed, nothing is.
+/// Text the keyboard typed, and where: the text box, and the text on either side of the cursor as the text box
+/// reported it right after the keyboard's last insert. Taking it back (undo, and ✕ after live typing) needs the text box
+/// to report exactly that again, with all of the typed text right before the cursor. It's never taken back once
+/// anything but the keyboard's own typing may have moved the cursor or changed the text (`invalidate`): iOS said the
+/// text or selection changed, the keyboard was put away, or the text box wasn't as the last insert left it. So only
+/// this text is ever deleted, and when that can't be shown, nothing is.
 public struct TypedText: Equatable, Sendable {
     public let hostID: String
-    /// The text before and after the cursor as the text box reported them just before the typing began.
-    public let before: String
-    public let after: String
-    /// Everything typed since, in order.
+    /// Everything typed, in order.
     public private(set) var typed = ""
+    /// The text before and after the cursor as the text box reported them right after the last insert (before the
+    /// first, until then). nil reads as "".
+    public private(set) var expectedBefore: String
+    public private(set) var expectedAfter: String
+    /// The cursor may have moved or the text changed since: it can't be shown to be where it was typed any more.
+    public private(set) var isInvalidated = false
 
+    /// Typing begins in `hostID`, which reports `before` and `after` around the cursor.
     public init(hostID: String, before: String?, after: String?) {
         self.hostID = hostID
-        self.before = before ?? ""
-        self.after = after ?? ""
+        expectedBefore = before ?? ""
+        expectedAfter = after ?? ""
     }
 
-    public mutating func append(_ text: String) {
+    /// The text box as read just before the keyboard types more: unless it's exactly as the last insert left it, the
+    /// cursor or the text moved meanwhile, and none of it is taken back.
+    public mutating func check(hostID current: String?, before: String?, after: String?) {
+        if current != hostID || (before ?? "") != expectedBefore || (after ?? "") != expectedAfter {
+            isInvalidated = true
+        }
+    }
+
+    /// The keyboard typed `text`; the text box now reports `before` and `after` around the cursor.
+    public mutating func append(_ text: String, before: String?, after: String?) {
         typed += text
+        expectedBefore = before ?? ""
+        expectedAfter = after ?? ""
     }
 
-    /// How many `deleteBackward` calls (one per character, as iOS deletes) take the typed text back; nil unless the
-    /// keyboard is still in the same text box with the cursor right after the typed text and the same text on either
-    /// side of it. Text boxes often report only part of the text around the cursor (the current line or sentence, or
-    /// the last few hundred characters), so either read may be cut short away from the cursor, but the two must
-    /// agree, and all of the typed text must be seen.
+    /// Something other than the keyboard's own typing may have moved the cursor or changed the text.
+    public mutating func invalidate() {
+        isInvalidated = true
+    }
+
+    /// How many `deleteBackward` calls (one per character, as iOS deletes) take the typed text back; nil unless
+    /// nothing invalidated it, the keyboard is in the same text box, the text around the cursor reads exactly as the
+    /// last insert left it, and all of the typed text is seen right before the cursor (text boxes often report only
+    /// part of the text: the current line, or the last few hundred characters).
     public func deleteCount(hostID current: String?, before: String?, after: String?) -> Int? {
-        guard !typed.isEmpty, current == hostID, let before, before.hasSuffix(typed) else { return nil }
-        let rest = String(before.dropLast(typed.count))
-        guard Self.agree(rest, self.before, nearCursorAtEnd: true),
-              Self.agree(after ?? "", self.after, nearCursorAtEnd: false)
+        guard !isInvalidated, !typed.isEmpty, current == hostID, (before ?? "") == expectedBefore,
+              (after ?? "") == expectedAfter, expectedBefore.hasSuffix(typed)
         else { return nil }
         return typed.count
-    }
-
-    /// Two reads of the text on one side of the cursor agree when they're equal, or when one is a non-empty part of
-    /// the other next to the cursor (a shorter read). An empty read agrees only with an empty one.
-    private static func agree(_ now: String, _ then: String, nearCursorAtEnd: Bool) -> Bool {
-        if now == then {
-            return true
-        }
-
-        guard !now.isEmpty, !then.isEmpty else { return false }
-        return nearCursorAtEnd
-            ? now.hasSuffix(then) || then.hasSuffix(now)
-            : now.hasPrefix(then) || then.hasPrefix(now)
     }
 }
 
