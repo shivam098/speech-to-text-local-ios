@@ -100,6 +100,7 @@ struct KeyboardView: View {
             }
 
             return model.modelLabel
+        case .appDictating: return "Dictating in the app…"
         case .starting: return "Starting…"
         case .listening: return "Listening · \(model.language.title)"
         case .finishing: return "Writing…"
@@ -200,6 +201,21 @@ struct KeyboardView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dictate")
                 .accessibilityIdentifier("kb.mic")
+            }
+
+        case .appDictating:
+            VStack(spacing: 6) {
+                pendingChip
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 76, height: 76)
+                    .background(Circle().fill(Keys.special))
+                    .accessibilityLabel("The app is dictating")
+                    .accessibilityIdentifier("kb.appDictating")
+                Text("The app is using the microphone. Its text stays in the app.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
         case .starting, .listening, .finishing:

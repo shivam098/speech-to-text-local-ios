@@ -80,9 +80,9 @@ final class FlowMailboxTests: XCTestCase {
                 requestID: id, hostID: "doc", language: .hindiEnglish,
                 startedAt: Date(timeIntervalSince1970: 1_800_000_000), level: 0.4, phrases: ["kya haal hai"],
                 partial: "sab"),
-            lastResult: DictationResult(
+            results: [DictationResult(
                 requestID: UUID(), outcome: .text, phrases: ["Hi."], text: "Hi.",
-                finishedAt: Date(timeIntervalSince1970: 1_799_999_000), duration: 1.5, modelLabel: "English — fast"))
+                finishedAt: Date(timeIntervalSince1970: 1_799_999_000), duration: 1.5, modelLabel: "English — fast")])
         try mailbox.writeSnapshot(snapshot)
         XCTAssertEqual(mailbox.readSnapshot(), snapshot)
     }
@@ -246,6 +246,28 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.keyboardLastSeen, Date(timeIntervalSince1970: 1_800_000_000))
         store.noteKeyboardShown(hasFullAccess: false)
         XCTAssertFalse(store.keyboardHasFullAccess)
+    }
+
+    /// A keyboard result typed or dismissed isn't offered again, also not by a keyboard process started later; one only
+    /// kept in History still is, until it's too old.
+    func testTypedOrDismissedResultsAreNotOfferedAgainAfterTheKeyboardRestarts() {
+        let now = Date()
+        func text(_ ago: TimeInterval) -> DictationResult {
+            DictationResult(
+                requestID: UUID(), outcome: .text, phrases: ["Hi."], text: "Hi.", hostID: "notes",
+                finishedAt: now.addingTimeInterval(-ago))
+        }
+
+        let tooOld = text(FlowTiming.offerTimeout)
+        let older = text(20)
+        let newer = text(10)
+        let snapshot = FlowSnapshot(heartbeat: now, results: [tooOld, older, newer])
+        SettingsStore(defaults: defaults).noteHandled(newer.requestID)
+
+        let restarted = SettingsStore(defaults: defaults)
+        XCTAssertEqual(snapshot.offer(excluding: restarted.handledResults(), at: now), older)
+        restarted.noteHandled(older.requestID)
+        XCTAssertNil(snapshot.offer(excluding: SettingsStore(defaults: defaults).handledResults(), at: now))
     }
 }
 

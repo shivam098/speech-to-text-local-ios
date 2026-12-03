@@ -14,7 +14,7 @@ final class KeyboardFlowMachineTests: XCTestCase {
     ) -> FlowSnapshot {
         FlowSnapshot(
             sessionID: phase == .off ? nil : UUID(), phase: phase, heartbeat: at(heartbeat), language: .english,
-            modelLabel: "English", engineName: "Test", dictation: dictation, lastResult: result)
+            modelLabel: "English", engineName: "Test", dictation: dictation, results: result.map { [$0] } ?? [])
     }
 
     /// The commands sent (their ids are random).
@@ -200,6 +200,35 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(
             k.handle(.snapshot(snapshot(.ready, heartbeat: 4, result: result), now: at(4))),
             [.deliver(result, insert: false)], "not started by this keyboard: offered, not typed")
+    }
+
+    func testTheAppsOwnDictationIsBusyButNotTheKeyboards() throws {
+        var k = readyKeyboard()
+        let pad = DictationProgress(
+            requestID: UUID(), hostID: nil, language: .english, startedAt: at(1), owner: .app, phrases: ["secret"])
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.listening, heartbeat: 1, dictation: pad), now: at(1))), [])
+        XCTAssertEqual(k.state, .appDictating)
+        XCTAssertFalse(k.state.isDictating, "no ✓ or ✕ for it")
+        XCTAssertEqual(k.handle(.doneTapped(now: at(2))), [])
+        XCTAssertEqual(k.handle(.cancelTapped(now: at(2))), [])
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: at(2))), [])
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.transcribing, heartbeat: 3, dictation: pad), now: at(3))), [])
+        XCTAssertEqual(k.state, .appDictating)
+
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 4), now: at(4))), [])
+        XCTAssertEqual(k.state, .ready)
+    }
+
+    func testTheKeyboardFindsItsResultAmongOthers() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let mine = DictationResult(
+            requestID: id, outcome: .text, phrases: ["Mine."], text: "Mine.", hostID: "doc", finishedAt: at(2))
+        let older = DictationResult(
+            requestID: UUID(), outcome: .text, phrases: ["Old."], text: "Old.", hostID: "doc", finishedAt: at(0.5))
+        var snap = snapshot(.ready, heartbeat: 2)
+        snap.results = [mine, older]
+        XCTAssertEqual(k.handle(.snapshot(snap, now: at(2))), [.deliver(mine, insert: true)])
     }
 
     func testCancelTakesBackLiveTypedText() throws {

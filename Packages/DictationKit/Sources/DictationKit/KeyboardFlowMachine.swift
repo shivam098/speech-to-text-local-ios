@@ -12,6 +12,9 @@ public enum KeyboardFlowState: Equatable, Sendable {
     case sessionStarting
     /// The mic key starts a dictation.
     case ready
+    /// The app is dictating on its own (the dictation pad, "Dictate to clipboard"): the microphone is busy, and this
+    /// keyboard can neither stop that dictation nor get its text.
+    case appDictating
     /// Start was sent; waiting for the app to start recording.
     case starting(requestID: UUID, since: Date)
     case listening(requestID: UUID)
@@ -62,7 +65,8 @@ public enum KeyboardFlowEffect: Equatable, Sendable {
 /// app says it's still transcribing it). ✓ and ✕ are sent again until the snapshot shows the app acted on them, and a
 /// quiet heartbeat mid-dictation gets `FlowTiming.appGoneGrace` before the dictation is given up. A dictation the app
 /// is recording for another keyboard (the keyboard was closed and opened again, maybe in another app) is taken over:
-/// its ✓ and ✕ work here, but its text is only typed in the text box it was started in.
+/// its ✓ and ✕ work here, but its text is only typed in the text box it was started in. The app's own dictations are
+/// only shown as busy (`appDictating`).
 public struct KeyboardFlowMachine: Sendable {
     public private(set) var state: KeyboardFlowState
     public private(set) var message: String?
@@ -185,7 +189,7 @@ public struct KeyboardFlowMachine: Sendable {
         }
 
         // A result for the dictation in progress (or one this keyboard is still owed).
-        if let result = snap.lastResult, let id = state.requestID, result.requestID == id {
+        if let id = state.requestID, let result = snap.result(for: id) {
             return finish(with: result, snap: snap)
         }
 
@@ -217,7 +221,7 @@ public struct KeyboardFlowMachine: Sendable {
 
             return emit(progress)
 
-        case .checking, .noSession, .sessionStarting, .ready:
+        case .checking, .noSession, .sessionStarting, .ready, .appDictating:
             switch snap.phase {
             case .off:
                 state = .noSession
@@ -228,6 +232,12 @@ public struct KeyboardFlowMachine: Sendable {
             case .listening, .transcribing:
                 guard let progress = snap.dictation else {
                     state = .ready
+                    return []
+                }
+
+                if progress.owner == .app {
+                    // The dictation pad or "Dictate to clipboard": busy, but not this keyboard's to stop or type.
+                    state = .appDictating
                     return []
                 }
 
@@ -300,7 +310,7 @@ public struct KeyboardFlowMachine: Sendable {
             // Cancelled for when the app catches up, so it can't start recording with nobody waiting.
             delivered.insert(id)
             return gaveUp(now: now) + [.send(.cancel(id, at: now))]
-        case .ready, .sessionStarting:
+        case .ready, .sessionStarting, .appDictating:
             // Ask once: the app may only have been slow to write its heartbeat.
             state = .checking(since: now)
             return [.send(.ping(at: now))]

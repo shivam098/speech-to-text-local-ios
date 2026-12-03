@@ -504,8 +504,8 @@ final class FlowControllerTests: XCTestCase {
 
         try mailbox.send(.stop(id))
         flow.drainInbox()
-        try await wait("the result") { mailbox.readSnapshot()?.lastResult?.requestID == id }
-        let result = try XCTUnwrap(mailbox.readSnapshot()?.lastResult)
+        try await wait("the result") { mailbox.readSnapshot()?.result(for: id) != nil }
+        let result = try XCTUnwrap(mailbox.readSnapshot()?.result(for: id))
         XCTAssertEqual(result.outcome, .text)
         XCTAssertEqual(result.text, "Testing the flow.")
         XCTAssertEqual(result.hostID, "notes")
@@ -515,6 +515,7 @@ final class FlowControllerTests: XCTestCase {
         try mailbox.send(.ack(id, .inserted))
         flow.drainInbox()
         XCTAssertEqual(flow.lastDelivery?.delivery, .inserted)
+        XCTAssertNil(mailbox.readSnapshot()?.result(for: id), "typed: no keyboard is offered it again")
         // The app is in the background during a session, where iOS allows no GPU work.
         XCTAssertTrue(engine.calls.contains { $0.call == "transcribe" })
         XCTAssertFalse(engine.calls.contains { $0.call != "warmUp" && $0.allowGPU }, "\(engine.calls)")

@@ -61,7 +61,7 @@ final class FlowSessionMachineTests: XCTestCase {
         XCTAssertEqual(
             m.handle(.finished(result, now: at(9))), [.deliver(result, owner: .keyboard), .publish(.result)])
         XCTAssertEqual(m.phase, .ready)
-        XCTAssertEqual(m.snapshot.lastResult, result)
+        XCTAssertEqual(m.snapshot.results, [result])
         XCTAssertEqual(m.snapshot.expiresAt, at(9 + 15 * 60), "the idle clock restarts after a dictation")
 
         // A late stop for it says the result again.
@@ -76,8 +76,7 @@ final class FlowSessionMachineTests: XCTestCase {
         XCTAssertEqual(
             m.handle(.command(.start(id, language: .english, hostID: nil, at: t0), from: .keyboard, now: t0)),
             [.publish(.result)])
-        XCTAssertEqual(m.snapshot.lastResult?.outcome, .noSession)
-        XCTAssertEqual(m.snapshot.lastResult?.requestID, id)
+        XCTAssertEqual(m.snapshot.result(for: id)?.outcome, .noSession)
         XCTAssertEqual(m.phase, .off)
     }
 
@@ -105,8 +104,8 @@ final class FlowSessionMachineTests: XCTestCase {
         XCTAssertEqual(
             m.handle(.command(.start(second, language: .english, hostID: "x", at: t0), from: .keyboard, now: t0)),
             [.publish(.result)])
-        XCTAssertEqual(m.snapshot.lastResult?.requestID, second)
-        XCTAssertEqual(m.snapshot.lastResult?.outcome, .failed)
+        XCTAssertEqual(m.snapshot.result(for: second)?.outcome, .failed)
+        XCTAssertEqual(m.snapshot.result(for: second)?.error, "Already dictating in the app.")
         XCTAssertEqual(m.snapshot.dictation?.requestID, first, "the first dictation goes on")
     }
 
@@ -118,12 +117,12 @@ final class FlowSessionMachineTests: XCTestCase {
             m.handle(.command(.cancel(id, at: at(1)), from: .keyboard, now: at(1))),
             [.cancelRecording(requestID: id), .publish(.result)])
         XCTAssertEqual(m.phase, .ready)
-        XCTAssertEqual(m.snapshot.lastResult?.outcome, .cancelled)
+        XCTAssertEqual(m.snapshot.result(for: id)?.outcome, .cancelled)
 
         // The recorder's late result for it is ignored.
         let late = DictationResult(requestID: id, outcome: .text, phrases: ["x"], text: "X.", finishedAt: at(2))
         XCTAssertEqual(m.handle(.finished(late, now: at(2))), [])
-        XCTAssertEqual(m.snapshot.lastResult?.outcome, .cancelled)
+        XCTAssertEqual(m.snapshot.result(for: id)?.outcome, .cancelled)
     }
 
     func testStartInTheOtherLanguageSwitchesFirst() {
@@ -189,7 +188,7 @@ final class FlowSessionMachineTests: XCTestCase {
             m.handle(.finished(result, now: at(4))),
             [.deliver(result, owner: .keyboard), .publish(.result), .tearDownSession(.interrupted), .publish(.state)])
         XCTAssertEqual(m.phase, .off)
-        XCTAssertEqual(m.snapshot.lastResult, result, "the text stays for the keyboard")
+        XCTAssertEqual(m.snapshot.results, [result], "the text stays for the keyboard")
     }
 
     func testTheSessionKeepsTheMicrophoneWhileADictationIsWritten() {
@@ -222,8 +221,8 @@ final class FlowSessionMachineTests: XCTestCase {
         let effects = m.handle(.sessionFailed(message: "The microphone stopped.", now: at(2)))
         XCTAssertEqual(effects.first, .cancelRecording(requestID: id))
         XCTAssertTrue(effects.contains(.tearDownSession(.failed)))
-        XCTAssertEqual(m.snapshot.lastResult?.outcome, .failed)
-        XCTAssertEqual(m.snapshot.lastResult?.error, "The microphone stopped.")
+        XCTAssertEqual(m.snapshot.result(for: id)?.outcome, .failed)
+        XCTAssertEqual(m.snapshot.result(for: id)?.error, "The microphone stopped.")
         XCTAssertEqual(m.snapshot.message, "The microphone stopped.")
         XCTAssertEqual(m.phase, .off)
     }
@@ -235,7 +234,7 @@ final class FlowSessionMachineTests: XCTestCase {
         XCTAssertEqual(
             m.handle(.command(.start(id, language: .english, hostID: nil, at: t0), from: .keyboard, now: t0)),
             [.publish(.result)])
-        XCTAssertEqual(m.snapshot.lastResult?.outcome, .failed)
+        XCTAssertEqual(m.snapshot.result(for: id)?.outcome, .failed)
     }
 
     func testPingAndAckNeedNoSession() {
@@ -246,5 +245,71 @@ final class FlowSessionMachineTests: XCTestCase {
         XCTAssertEqual(
             m.handle(.command(.ack(id, .savedToHistory, at: at(4)), from: .keyboard, now: at(4))),
             [.acknowledged(requestID: id, delivery: .savedToHistory)])
+    }
+
+    /// Each keyboard dictation's result stays for the keyboards until one typed or discarded it, or it's too old; the
+    /// app's own dictations never replace it.
+    func testKeyboardResultsAreKeptPerDictationUntilTypedOrTooOld() {
+        var m = readyMachine()
+        let missed = UUID()
+        _ = m.handle(.command(.start(missed, language: .english, hostID: "d", at: at(1)), from: .keyboard, now: at(1)))
+        _ = m.handle(.command(.stop(missed, at: at(2)), from: .keyboard, now: at(2)))
+        let missedResult = DictationResult(
+            requestID: missed, outcome: .text, phrases: ["Hi."], text: "Hi.", hostID: "d", finishedAt: at(3))
+        _ = m.handle(.finished(missedResult, now: at(3)))
+
+        // The dictation pad, while the keyboard was away.
+        let pad = UUID()
+        _ = m.handle(.command(.start(pad, language: .english, hostID: nil, at: at(4)), from: .app, now: at(4)))
+        _ = m.handle(.command(.stop(pad, at: at(5)), from: .app, now: at(5)))
+        let padResult = DictationResult(requestID: pad, outcome: .text, phrases: ["Pad."], text: "Pad.", finishedAt: at(6))
+        _ = m.handle(.finished(padResult, now: at(6)))
+        XCTAssertEqual(m.lastResult, padResult)
+        XCTAssertEqual(m.snapshot.results, [missedResult], "the pad's text isn't the keyboard's")
+
+        // Kept in History by a keyboard in another app: still offered to the next one.
+        XCTAssertEqual(
+            m.handle(.command(.ack(missed, .savedToHistory, at: at(7)), from: .keyboard, now: at(7))),
+            [.acknowledged(requestID: missed, delivery: .savedToHistory)])
+        XCTAssertEqual(m.snapshot.results, [missedResult])
+        // Typed: gone, so no keyboard offers it again.
+        XCTAssertEqual(
+            m.handle(.command(.ack(missed, .inserted, at: at(8)), from: .keyboard, now: at(8))),
+            [.acknowledged(requestID: missed, delivery: .inserted), .publish(.state)])
+        XCTAssertEqual(m.snapshot.results, [])
+
+        // Not picked up at all: gone once too old to offer.
+        let late = UUID()
+        _ = m.handle(.command(.start(late, language: .english, hostID: "d", at: at(9)), from: .keyboard, now: at(9)))
+        let lateResult = DictationResult(
+            requestID: late, outcome: .text, phrases: ["Bye."], text: "Bye.", hostID: "d", finishedAt: at(10))
+        _ = m.handle(.command(.stop(late, at: at(9.5)), from: .keyboard, now: at(9.5)))
+        _ = m.handle(.finished(lateResult, now: at(10)))
+        _ = m.handle(.tick(now: at(10 + FlowTiming.offerTimeout - 1)))
+        XCTAssertEqual(m.snapshot.results, [lateResult])
+        _ = m.handle(.tick(now: at(10 + FlowTiming.offerTimeout)))
+        XCTAssertEqual(m.snapshot.results, [])
+    }
+
+    func testAKeyboardCanOnlyStopOrCancelItsOwnDictations() {
+        var m = readyMachine()
+        let pad = UUID()
+        _ = m.handle(.command(.start(pad, language: .english, hostID: nil, at: at(1)), from: .app, now: at(1)))
+        XCTAssertEqual(m.snapshot.dictation?.owner, .app)
+        XCTAssertEqual(m.handle(.command(.stop(pad, at: at(2)), from: .keyboard, now: at(2))), [.publish(.state)])
+        XCTAssertEqual(m.handle(.command(.cancel(pad, at: at(2)), from: .keyboard, now: at(2))), [.publish(.state)])
+        XCTAssertEqual(m.phase, .listening, "the pad goes on")
+        XCTAssertEqual(
+            m.handle(.command(.stop(pad, at: at(3)), from: .app, now: at(3))),
+            [.finishRecording(requestID: pad), .publish(.state)])
+
+        var other = readyMachine()
+        let typed = UUID()
+        _ = other.handle(
+            .command(.start(typed, language: .english, hostID: "d", at: at(1)), from: .keyboard, now: at(1)))
+        XCTAssertEqual(other.snapshot.dictation?.owner, .keyboard)
+        XCTAssertEqual(
+            other.handle(.command(.cancel(typed, at: at(2)), from: .app, now: at(2))),
+            [.cancelRecording(requestID: typed), .publish(.result)], "the app can stop anything (End session, a call)")
     }
 }

@@ -42,7 +42,9 @@ final class KeyboardModel: ObservableObject {
     private var typing: (requestID: UUID, live: LiveTyping, typed: TypedText?)?
     /// The last text typed here (a dictation, or one from History), for undo.
     private var lastInsert: TypedText?
-    private var handled: Set<UUID> = []
+    /// Keyboard results offered or typed here; the typed and dismissed ones are remembered across keyboard processes
+    /// (`SettingsStore.handledResults`), so they're never offered again.
+    private var handled: Set<UUID>
     private var languageChangedAt: Date?
     private var deleteTimer: Timer?
     private var deleteRepeats = 0
@@ -52,6 +54,7 @@ final class KeyboardModel: ObservableObject {
         machine = KeyboardFlowMachine(now: now)
         state = machine.state
         language = SettingsStore.shared.load().language
+        handled = SettingsStore.shared.handledResults()
     }
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
@@ -254,12 +257,22 @@ final class KeyboardModel: ObservableObject {
         type(typing.finish(result.phrases), noting: &typed)
         lastInsert = typed
         pendingInsert = nil
+        settled(result.requestID, .inserted)
         syncUndo()
         haptic(.medium)
     }
 
     func dismissPending() {
+        guard let result = pendingInsert else { return }
         pendingInsert = nil
+        settled(result.requestID, .discarded)
+    }
+
+    /// A keyboard result was typed or thrown away: the app drops it from the snapshot, and no keyboard offers it again.
+    private func settled(_ requestID: UUID, _ delivery: FlowCommand.Delivery) {
+        handled.insert(requestID)
+        store.noteHandled(requestID)
+        send(.ack(requestID, delivery))
     }
 
     func toggleHistory() {
@@ -332,8 +345,7 @@ final class KeyboardModel: ObservableObject {
         }
 
         // A keyboard dictation that ended while this keyboard wasn't looking (closed, or in another app): offered here.
-        if let result = machine.snapshot?.lastResult, result.isOfferedToKeyboards(at: Date()),
-           !handled.contains(result.requestID), !state.isDictating, pendingInsert == nil {
+        if !state.isDictating, pendingInsert == nil, let result = machine.snapshot?.offer(excluding: handled, at: Date()) {
             handled.insert(result.requestID)
             pendingInsert = result
         }
@@ -387,7 +399,7 @@ final class KeyboardModel: ObservableObject {
         var typed = own?.typed
         type(live.finish(result.phrases), noting: &typed)
         lastInsert = typed
-        send(.ack(result.requestID, .inserted))
+        settled(result.requestID, .inserted)
         notifyHaptic(.success)
     }
 

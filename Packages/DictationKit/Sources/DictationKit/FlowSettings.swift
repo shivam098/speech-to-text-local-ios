@@ -104,6 +104,9 @@ public final class SettingsStore: @unchecked Sendable {
     static let keyboardFullAccessKey = "keyboardFullAccessSeenAt"
     static let keyboardSeenKey = "keyboardSeenAt"
     static let debugAudioFileKey = "debugAudioFile"
+    static let keyboardHandledResultsKey = "keyboardHandledResults"
+    /// The most handled results remembered: far more than `FlowSnapshot.results` can hold.
+    static let maxHandledResults = 50
 
     public let defaults: UserDefaults
 
@@ -216,6 +219,20 @@ public final class SettingsStore: @unchecked Sendable {
     public var keyboardLastSeen: Date? {
         let value = defaults.double(forKey: Self.keyboardSeenKey)
         return value > 0 ? Date(timeIntervalSince1970: value) : nil
+    }
+
+    /// Keyboard dictations a keyboard typed, or whose "Insert" offer was dismissed: never offered again, also not by a
+    /// keyboard process started later.
+    public func handledResults() -> Set<UUID> {
+        Set((defaults.stringArray(forKey: Self.keyboardHandledResultsKey) ?? []).compactMap(UUID.init(uuidString:)))
+    }
+
+    public func noteHandled(_ requestID: UUID) {
+        var ids = (defaults.stringArray(forKey: Self.keyboardHandledResultsKey) ?? []).filter {
+            $0 != requestID.uuidString
+        }
+        ids.append(requestID.uuidString)
+        defaults.set(Array(ids.suffix(Self.maxHandledResults)), forKey: Self.keyboardHandledResultsKey)
     }
 
     // MARK: DEBUG audio input

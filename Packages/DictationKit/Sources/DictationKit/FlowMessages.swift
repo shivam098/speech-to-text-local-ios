@@ -88,12 +88,20 @@ public struct FlowCommand: Codable, Equatable, Sendable {
     }
 }
 
+/// Who started a dictation: the keyboard (through the inbox), or the app itself (the dictation pad, "Dictate to
+/// clipboard"). Only the keyboard's own can be stopped, cancelled or typed by a keyboard.
+public enum DictationOwner: String, Codable, Sendable {
+    case keyboard
+    case app
+}
+
 /// The dictation being recorded or transcribed.
 public struct DictationProgress: Codable, Equatable, Sendable {
     public var requestID: UUID
     public var hostID: String?
     public var language: SpeechLanguage
     public var startedAt: Date
+    public var owner: DictationOwner
     /// 0 (silence) to 1 (loud speech), for the level meter.
     public var level: Float
     /// Finished phrases (cut at pauses, never changed once here), ready for live typing.
@@ -106,6 +114,7 @@ public struct DictationProgress: Codable, Equatable, Sendable {
         hostID: String?,
         language: SpeechLanguage,
         startedAt: Date,
+        owner: DictationOwner = .keyboard,
         level: Float = 0,
         phrases: [String] = [],
         partial: String = ""
@@ -114,6 +123,7 @@ public struct DictationProgress: Codable, Equatable, Sendable {
         self.hostID = hostID
         self.language = language
         self.startedAt = startedAt
+        self.owner = owner
         self.level = level
         self.phrases = phrases
         self.partial = partial
@@ -190,7 +200,9 @@ public struct FlowSnapshot: Codable, Equatable, Sendable {
     /// "Offline models".
     public var engineName: String
     public var dictation: DictationProgress?
-    public var lastResult: DictationResult?
+    /// How the keyboard's recent dictations ended, oldest first: each stays until a keyboard typed or discarded it, or
+    /// it's older than `FlowTiming.offerTimeout`. The app's own dictations are never here.
+    public var results: [DictationResult]
     /// Something to show: "Loading English…", "Microphone permission is off".
     public var message: String?
 
@@ -204,7 +216,7 @@ public struct FlowSnapshot: Codable, Equatable, Sendable {
         modelLabel: String = "",
         engineName: String = "",
         dictation: DictationProgress? = nil,
-        lastResult: DictationResult? = nil,
+        results: [DictationResult] = [],
         message: String? = nil
     ) {
         self.sessionID = sessionID
@@ -216,8 +228,18 @@ public struct FlowSnapshot: Codable, Equatable, Sendable {
         self.modelLabel = modelLabel
         self.engineName = engineName
         self.dictation = dictation
-        self.lastResult = lastResult
+        self.results = results
         self.message = message
+    }
+
+    public func result(for requestID: UUID) -> DictationResult? {
+        results.last { $0.requestID == requestID }
+    }
+
+    /// The newest keyboard dictation's text no keyboard typed yet (`handled`: typed or dismissed already), still recent
+    /// enough to offer as "Insert: …".
+    public func offer(excluding handled: Set<UUID>, at now: Date) -> DictationResult? {
+        results.last { $0.isOfferedToKeyboards(at: now) && !handled.contains($0.requestID) }
     }
 
     /// The app answered recently: it's running (a session keeps it running in the background).

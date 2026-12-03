@@ -12,13 +12,6 @@ public enum FlowEndReason: String, Codable, Sendable {
     case failed
 }
 
-/// Who started a dictation: the keyboard (through the inbox), or the app itself (the dictation pad, "Dictate to
-/// clipboard").
-public enum DictationOwner: String, Codable, Sendable {
-    case keyboard
-    case app
-}
-
 public enum FlowEvent: Equatable, Sendable {
     /// Turn the session on (the app's button, the keyboard's "Start session" link, the intent).
     case startSession(now: Date)
@@ -69,16 +62,22 @@ public struct FlowSessionMachine: Sendable {
 
     public struct Active: Equatable, Sendable {
         public var progress: DictationProgress
-        public let owner: DictationOwner
         public var stopping: Bool
+        public var owner: DictationOwner { progress.owner }
     }
+
+    /// The most keyboard results kept for the keyboards at once.
+    static let maxKeptResults = 10
 
     public private(set) var session: Session?
     public private(set) var active: Active?
     public private(set) var language: SpeechLanguage
     public private(set) var modelLabel: String
     public var engineName: String
+    /// The last dictation's result, whoever started it (the app's own screens wait for theirs here).
     public private(set) var lastResult: DictationResult?
+    /// The keyboard's results, for the snapshot (`FlowSnapshot.results`).
+    public private(set) var keyboardResults: [DictationResult] = []
     public private(set) var lastActivity: Date
     public private(set) var heartbeat: Date
     public private(set) var message: String?
@@ -139,7 +138,7 @@ public struct FlowSessionMachine: Sendable {
             modelLabel: modelLabel,
             engineName: engineName,
             dictation: active?.progress,
-            lastResult: lastResult,
+            results: keyboardResults,
             message: message)
     }
 
@@ -214,7 +213,7 @@ public struct FlowSessionMachine: Sendable {
         case .finished(let result, let now):
             guard let active, active.progress.requestID == result.requestID else { return [] }
             self.active = nil
-            lastResult = result
+            keep(result, owner: active.owner)
             lastActivity = now
             heartbeat = now
             var effects: [FlowEffect] = [.deliver(result, owner: active.owner), .publish(.result)]
@@ -237,6 +236,12 @@ public struct FlowSessionMachine: Sendable {
         case .tick(let now):
             heartbeat = now
             var effects: [FlowEffect] = []
+            let kept = keyboardResults.count
+            keyboardResults.removeAll { now.timeIntervalSince($0.finishedAt) >= FlowTiming.offerTimeout }
+            if keyboardResults.count != kept && session == nil {
+                effects.append(.publish(.state))
+            }
+
             if let active, !active.stopping, now.timeIntervalSince(active.progress.startedAt) >= maxDictation {
                 // The longest dictation: finished and typed, so the mic can't stay on by mistake.
                 self.active?.stopping = true
@@ -248,6 +253,7 @@ public struct FlowSessionMachine: Sendable {
             }
 
             if session != nil && effects.isEmpty {
+                // The snapshot is written with it (results that got too old are gone from it).
                 effects.append(.publish(.heartbeat))
             }
 
@@ -275,13 +281,15 @@ public struct FlowSessionMachine: Sendable {
 
             if owner == .keyboard && (session == nil || session?.ready == false) {
                 let error = session == nil ? nil : "The session is still starting."
-                return reject(requestID, outcome: session == nil ? .noSession : .failed, error: error, now: now)
+                return reject(
+                    requestID, outcome: session == nil ? .noSession : .failed, error: error, owner: owner, now: now)
             }
 
-            if active != nil {
-                let error = active?.stopping == true
-                    ? "Still writing the last dictation." : "Already dictating in the app."
-                return reject(requestID, outcome: .failed, error: error, now: now)
+            if let active {
+                let error = active.stopping
+                    ? "Still writing the last dictation."
+                    : active.owner == .app ? "Already dictating in the app." : "Already dictating."
+                return reject(requestID, outcome: .failed, error: error, owner: owner, now: now)
             }
 
             var effects: [FlowEffect] = []
@@ -292,8 +300,7 @@ public struct FlowSessionMachine: Sendable {
 
             active = Active(
                 progress: DictationProgress(
-                    requestID: requestID, hostID: command.hostID, language: language, startedAt: now),
-                owner: owner,
+                    requestID: requestID, hostID: command.hostID, language: language, startedAt: now, owner: owner),
                 stopping: false)
             lastActivity = now
             effects.append(.beginRecording(requestID: requestID, language: language))
@@ -305,7 +312,8 @@ public struct FlowSessionMachine: Sendable {
 
         case .stop:
             guard let requestID = command.requestID else { return [] }
-            if let active, active.progress.requestID == requestID {
+            // A keyboard can only stop its own dictations; the app can stop any.
+            if let active, active.progress.requestID == requestID, owner == .app || active.owner == .keyboard {
                 if active.stopping {
                     return [.publish(.state)]
                 }
@@ -316,10 +324,11 @@ public struct FlowSessionMachine: Sendable {
             }
 
             // Already finished: the result is in the snapshot; say so again.
-            return lastResult?.requestID == requestID ? [.publish(.result)] : [.publish(.state)]
+            return keyboardResults.contains { $0.requestID == requestID } ? [.publish(.result)] : [.publish(.state)]
 
         case .cancel:
-            guard let requestID = command.requestID, let active, active.progress.requestID == requestID else {
+            guard let requestID = command.requestID, let active, active.progress.requestID == requestID,
+                  owner == .app || active.owner == .keyboard else {
                 return [.publish(.state)]
             }
 
@@ -328,7 +337,7 @@ public struct FlowSessionMachine: Sendable {
             let result = DictationResult(
                 requestID: requestID, outcome: .cancelled, hostID: active.progress.hostID, finishedAt: now,
                 duration: now.timeIntervalSince(active.progress.startedAt))
-            lastResult = result
+            keep(result, owner: active.owner)
             var effects: [FlowEffect] = [.cancelRecording(requestID: requestID), .publish(.result)]
             if let reason = endAfterDictation {
                 effects += end(reason, now: now)
@@ -338,7 +347,26 @@ public struct FlowSessionMachine: Sendable {
 
         case .ack:
             guard let requestID = command.requestID, let delivery = command.delivery else { return [] }
-            return [.acknowledged(requestID: requestID, delivery: delivery)]
+            var effects: [FlowEffect] = [.acknowledged(requestID: requestID, delivery: delivery)]
+            // Typed or thrown away: no keyboard is offered it again. Kept in History instead: still offered to a
+            // keyboard (one started later may type it) until it's too old.
+            if delivery != .savedToHistory, keyboardResults.contains(where: { $0.requestID == requestID }) {
+                keyboardResults.removeAll { $0.requestID == requestID }
+                effects.append(.publish(.state))
+            }
+
+            return effects
+        }
+    }
+
+    /// Notes a dictation's result: the app's screens wait for `lastResult`, the keyboards read theirs from the snapshot.
+    private mutating func keep(_ result: DictationResult, owner: DictationOwner) {
+        lastResult = result
+        guard owner == .keyboard else { return }
+        keyboardResults.removeAll { $0.requestID == result.requestID }
+        keyboardResults.append(result)
+        if keyboardResults.count > Self.maxKeptResults {
+            keyboardResults.removeFirst(keyboardResults.count - Self.maxKeptResults)
         }
     }
 
@@ -346,9 +374,10 @@ public struct FlowSessionMachine: Sendable {
         _ requestID: UUID,
         outcome: DictationResult.Outcome,
         error: String?,
+        owner: DictationOwner,
         now: Date
     ) -> [FlowEffect] {
-        lastResult = DictationResult(requestID: requestID, outcome: outcome, error: error, finishedAt: now)
+        keep(DictationResult(requestID: requestID, outcome: outcome, error: error, finishedAt: now), owner: owner)
         return [.publish(.result)]
     }
 
@@ -361,7 +390,7 @@ public struct FlowSessionMachine: Sendable {
                 requestID: active.progress.requestID, outcome: .failed, hostID: active.progress.hostID,
                 error: message ?? "The session ended.", finishedAt: now,
                 duration: now.timeIntervalSince(active.progress.startedAt))
-            lastResult = result
+            keep(result, owner: .keyboard)
             effects += [.cancelRecording(requestID: active.progress.requestID), .deliver(result, owner: .keyboard)]
         }
 
