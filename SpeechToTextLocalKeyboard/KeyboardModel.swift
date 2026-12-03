@@ -477,7 +477,8 @@ final class KeyboardModel: ObservableObject {
     private func type(_ text: String, noting typed: inout TypedText?) {
         guard !text.isEmpty, let controller else { return }
         let proxy = controller.textDocumentProxy
-        let before = proxy.documentContextBeforeInput
+        // nil can mean either an empty field or a host that isn't reporting its text.
+        let before = proxy.documentContextBeforeInput ?? (proxy.hasText ? nil : "")
         let after = proxy.documentContextAfterInput
         if typed == nil {
             typed = TypedText(hostID: controller.hostID, before: before, after: after)

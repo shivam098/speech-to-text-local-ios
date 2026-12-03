@@ -68,7 +68,7 @@ public struct TypedText: Equatable, Sendable {
     /// Everything typed, in order.
     public private(set) var typed = ""
     /// The text before and after the cursor as the text box reported them right after the last insert (before the
-    /// first, until then). nil reads as "".
+    /// first, until then). An absent after-context reads as ""; a missing before-context cannot prove an insert.
     public private(set) var expectedBefore: String
     public private(set) var expectedAfter: String
     /// The cursor may have moved or the text changed since: it can't be shown to be where it was typed any more.
@@ -79,12 +79,13 @@ public struct TypedText: Equatable, Sendable {
         self.hostID = hostID
         expectedBefore = before ?? ""
         expectedAfter = after ?? ""
+        isInvalidated = before == nil
     }
 
     /// The text box as read just before the keyboard types more: unless it's exactly as the last insert left it, the
     /// cursor or the text moved meanwhile, and none of it is taken back.
     public mutating func check(hostID current: String?, before: String?, after: String?) {
-        if current != hostID || (before ?? "") != expectedBefore || (after ?? "") != expectedAfter {
+        if current != hostID || before != expectedBefore || (after ?? "") != expectedAfter {
             isInvalidated = true
         }
     }

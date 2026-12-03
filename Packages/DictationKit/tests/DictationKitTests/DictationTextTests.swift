@@ -80,7 +80,7 @@ final class DictationTextTests: XCTestCase {
         XCTAssertEqual(hello.deleteCount(hostID: "doc", before: "Note: Hello there.", after: nil), 13)
         XCTAssertEqual(hello.deleteCount(hostID: "doc", before: "Note: Hello there.", after: ""), 13)
         XCTAssertEqual(
-            typed("Café 👍🏽", before: nil).deleteCount(hostID: "doc", before: "Café 👍🏽", after: nil), 6,
+            typed("Café 👍🏽", before: "").deleteCount(hostID: "doc", before: "Café 👍🏽", after: nil), 6,
             "one delete per character, as iOS deletes")
 
         // Typed in two steps (live typing), in the middle of the text.
@@ -137,6 +137,7 @@ final class DictationTextTests: XCTestCase {
         XCTAssertNil(refused.deleteCount(hostID: "doc", before: "Keep Word.", after: ""), "would leave \"Keep\"")
 
         // The first read was missing, and the text box refused the words it already ends with.
+        XCTAssertTrue(typed("Word.", before: nil, nowBefore: "Word.").isInvalidated)
         XCTAssertNil(
             typed(" Word.", before: nil, nowBefore: "Keep Word.").deleteCount(hostID: "doc", before: "Keep Word.", after: nil))
         // The text before the cursor changed otherwise meanwhile, or the text after it did (it went somewhere else).
