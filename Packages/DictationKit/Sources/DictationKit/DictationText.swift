@@ -56,19 +56,52 @@ public enum DictationText {
     }
 }
 
-/// Taking typed text back (the keyboard's undo, and ✕ after live typing) only when the text before the cursor still
-/// ends with it, so the person's own text is never deleted.
-public enum TextUndo {
-    /// How many characters `deleteBackward` must remove to take back `inserted`; nil when the text before the cursor
-    /// doesn't end with it (the cursor moved, or something was typed after it). Apps often report only the end of the
-    /// text before the cursor (the current line or sentence): that end must then be the end of `inserted`.
-    public static func deleteCount(inserted: String, before: String?) -> Int? {
-        guard !inserted.isEmpty, let before, !before.isEmpty else { return nil }
-        if before.hasSuffix(inserted) || inserted.hasSuffix(before) {
-            return inserted.count
+/// Text the keyboard typed, and where: the text box, and the text on either side of the cursor just before the first
+/// character went in. Taking it back (undo, and ✕ after live typing) checks all of that again, so only this text is
+/// ever deleted: when the text box, the cursor or the text around it changed, nothing is.
+public struct TypedText: Equatable, Sendable {
+    public let hostID: String
+    /// The text before and after the cursor as the text box reported them just before the typing began.
+    public let before: String
+    public let after: String
+    /// Everything typed since, in order.
+    public private(set) var typed = ""
+
+    public init(hostID: String, before: String?, after: String?) {
+        self.hostID = hostID
+        self.before = before ?? ""
+        self.after = after ?? ""
+    }
+
+    public mutating func append(_ text: String) {
+        typed += text
+    }
+
+    /// How many `deleteBackward` calls (one per character, as iOS deletes) take the typed text back; nil unless the
+    /// keyboard is still in the same text box with the cursor right after the typed text and the same text on either
+    /// side of it. Text boxes often report only part of the text around the cursor (the current line or sentence, or
+    /// the last few hundred characters), so either read may be cut short away from the cursor, but the two must
+    /// agree, and all of the typed text must be seen.
+    public func deleteCount(hostID current: String?, before: String?, after: String?) -> Int? {
+        guard !typed.isEmpty, current == hostID, let before, before.hasSuffix(typed) else { return nil }
+        let rest = String(before.dropLast(typed.count))
+        guard Self.agree(rest, self.before, nearCursorAtEnd: true),
+              Self.agree(after ?? "", self.after, nearCursorAtEnd: false)
+        else { return nil }
+        return typed.count
+    }
+
+    /// Two reads of the text on one side of the cursor agree when they're equal, or when one is a non-empty part of
+    /// the other next to the cursor (a shorter read). An empty read agrees only with an empty one.
+    private static func agree(_ now: String, _ then: String, nearCursorAtEnd: Bool) -> Bool {
+        if now == then {
+            return true
         }
 
-        return nil
+        guard !now.isEmpty, !then.isEmpty else { return false }
+        return nearCursorAtEnd
+            ? now.hasSuffix(then) || then.hasSuffix(now)
+            : now.hasPrefix(then) || then.hasPrefix(now)
     }
 }
 

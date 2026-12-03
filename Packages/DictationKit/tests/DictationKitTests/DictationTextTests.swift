@@ -64,16 +64,62 @@ final class DictationTextTests: XCTestCase {
         XCTAssertEqual(typing.typed, " The build is green and the tests pass.", "typed holds all of it, for undo")
     }
 
-    func testUndoTakesBackOnlyTextThatIsStillThere() {
-        XCTAssertEqual(TextUndo.deleteCount(inserted: " Hello there.", before: "Note: Hello there."), 13)
+    private func typed(_ text: String, before: String?, after: String? = nil, in host: String = "doc") -> TypedText {
+        var typed = TypedText(hostID: host, before: before, after: after)
+        typed.append(text)
+        return typed
+    }
+
+    func testUndoTakesBackTypedTextWhereItWasTyped() {
+        let hello = typed(" Hello there.", before: "Note:")
+        XCTAssertEqual(hello.deleteCount(hostID: "doc", before: "Note: Hello there.", after: nil), 13)
+        XCTAssertEqual(hello.deleteCount(hostID: "doc", before: "Note: Hello there.", after: ""), 13)
         XCTAssertEqual(
-            TextUndo.deleteCount(inserted: "Café 👍🏽", before: "Café 👍🏽"), 6, "one delete per character, as iOS deletes")
+            typed("Café 👍🏽", before: nil).deleteCount(hostID: "doc", before: "Café 👍🏽", after: nil), 6,
+            "one delete per character, as iOS deletes")
+
+        // Typed in two steps (live typing), in the middle of the text.
+        var live = TypedText(hostID: "doc", before: "Dear Sam, ", after: " Best, Ana")
+        live.append("Thanks for")
+        live.append(" the update.")
         XCTAssertEqual(
-            TextUndo.deleteCount(inserted: "First line.\nSecond line.", before: "Second line."), 24,
-            "only the current line is reported: it ends the inserted text")
-        XCTAssertNil(TextUndo.deleteCount(inserted: "Hello there.", before: "Hello there. And more"))
-        XCTAssertNil(TextUndo.deleteCount(inserted: "Hello", before: nil))
-        XCTAssertNil(TextUndo.deleteCount(inserted: "", before: "x"))
+            live.deleteCount(hostID: "doc", before: "Dear Sam, Thanks for the update.", after: " Best, Ana"), 22)
+
+        // Text boxes that report only part of the text: the last characters, or the current line.
+        let long = String(repeating: "word ", count: 40)
+        XCTAssertEqual(
+            typed("Done.", before: long).deleteCount(hostID: "doc", before: "word word Done.", after: nil), 5)
+        XCTAssertEqual(
+            typed("Done.", before: "word word ").deleteCount(hostID: "doc", before: long + "Done.", after: nil), 5)
+        XCTAssertEqual(
+            typed(" More.", before: "Line two.", after: "\nLine three.")
+                .deleteCount(hostID: "doc", before: "Line two. More.", after: "\nLine"), 6)
+    }
+
+    func testUndoDeletesNothingItCantVerify() {
+        let hello = typed(" Hello there.", before: "Note:")
+        XCTAssertNil(hello.deleteCount(hostID: "other", before: "Note: Hello there.", after: nil), "another text box")
+        XCTAssertNil(hello.deleteCount(hostID: nil, before: "Note: Hello there.", after: nil))
+        XCTAssertNil(hello.deleteCount(hostID: "doc", before: "Note: Hello there. And more", after: nil))
+        XCTAssertNil(hello.deleteCount(hostID: "doc", before: nil, after: nil))
+        XCTAssertNil(
+            hello.deleteCount(hostID: "doc", before: "Note: Hello there.", after: " P.S."), "text typed after it")
+        XCTAssertNil(
+            hello.deleteCount(hostID: "doc", before: "Intro: Hello there.", after: nil),
+            "the cursor is after the same words somewhere else")
+        XCTAssertNil(
+            typed("Hi.", before: nil).deleteCount(hostID: "doc", before: "Note Hi.", after: nil),
+            "typed at the start of the text, which now has text before it")
+        XCTAssertNil(
+            typed("Hi.", before: "Note ").deleteCount(hostID: "doc", before: "Hi.", after: nil),
+            "nothing left to show the text before is the same")
+
+        // Only the end of what was typed is seen (the text box reports the current line): it can't be verified.
+        XCTAssertNil(
+            typed("First line.\nSecond line.", before: nil).deleteCount(hostID: "doc", before: "Second line.", after: nil))
+        XCTAssertNil(
+            typed("Hello there. I agree.", before: "").deleteCount(hostID: "doc", before: "agree.", after: nil))
+        XCTAssertNil(TypedText(hostID: "doc", before: "x", after: nil).deleteCount(hostID: "doc", before: "x", after: nil))
     }
 
     func testDeleteRepeatsFasterTheLongerItIsHeld() {

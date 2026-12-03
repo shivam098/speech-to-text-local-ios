@@ -38,8 +38,10 @@ final class KeyboardModel: ObservableObject {
     private weak var controller: KeyboardViewController?
     /// The keyboard is on screen (between `attach` and `detach`): only then is anything typed.
     private var isAttached = false
-    private var typing: (requestID: UUID, live: LiveTyping)?
-    private var lastInsert: String?
+    /// The keyboard's own dictation, typed as it's spoken: what was typed, and where.
+    private var typing: (requestID: UUID, live: LiveTyping, typed: TypedText?)?
+    /// The last text typed here (a dictation, or one from History), for undo.
+    private var lastInsert: TypedText?
     private var handled: Set<UUID> = []
     private var languageChangedAt: Date?
     private var deleteTimer: Timer?
@@ -105,6 +107,8 @@ final class KeyboardModel: ObservableObject {
         guard self.controller === controller else { return }
         refreshKeys()
         if controller.hostID != machine.hostID {
+            lastInsert = nil
+            syncUndo()
             let full = controller.hasFullAccess
             snapshot = full ? mailbox.readSnapshot() : nil
             run(machine.handle(
@@ -139,7 +143,8 @@ final class KeyboardModel: ObservableObject {
         run(machine.handle(.micTapped(language: language, now: Date())))
         if before == .ready, let id = machine.ownRequestID, let proxy {
             typing = (id, DictationText.liveTyping(
-                textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load()))
+                textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load()),
+                nil)
             preview = ""
             haptic(.medium)
         }
@@ -227,15 +232,11 @@ final class KeyboardModel: ObservableObject {
         controller?.advanceToNextInputMode()
     }
 
-    /// Takes back the last dictation typed, if it's still right before the cursor.
+    /// Takes back the last dictation typed, if it's still right before the cursor, where it was typed.
     func undo() {
-        guard let inserted = lastInsert, let proxy else { return }
-        if let count = TextUndo.deleteCount(inserted: inserted, before: proxy.documentContextBeforeInput) {
-            for _ in 0..<count {
-                proxy.deleteBackward()
-            }
-        } else {
-            notice = "The text before the cursor changed, so nothing was undone."
+        guard let inserted = lastInsert else { return }
+        if !takeBack(inserted) {
+            notice = "The text around the cursor changed, so nothing was undone."
         }
 
         lastInsert = nil
@@ -249,12 +250,9 @@ final class KeyboardModel: ObservableObject {
         guard let result = pendingInsert, let proxy else { return }
         let typing = DictationText.liveTyping(
             textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
-        let text = typing.finish(result.phrases)
-        if !text.isEmpty {
-            proxy.insertText(text)
-        }
-
-        lastInsert = typing.typed
+        var typed: TypedText?
+        type(typing.finish(result.phrases), noting: &typed)
+        lastInsert = typed
         pendingInsert = nil
         syncUndo()
         haptic(.medium)
@@ -279,9 +277,9 @@ final class KeyboardModel: ObservableObject {
     func insertHistory(_ item: HistoryItem) {
         guard let proxy else { return }
         let before = proxy.documentContextBeforeInput ?? ""
-        let text = (before.isEmpty || before.last?.isWhitespace == true ? "" : " ") + item.text
-        proxy.insertText(text)
-        lastInsert = text
+        var typed: TypedText?
+        type((before.isEmpty || before.last?.isWhitespace == true ? "" : " ") + item.text, noting: &typed)
+        lastInsert = typed
         showingHistory = false
         syncUndo()
         haptic(.light)
@@ -359,12 +357,10 @@ final class KeyboardModel: ObservableObject {
     private func show(_ progress: DictationProgress, own: Bool) {
         level = progress.level
         startedAt = progress.startedAt
-        if own, canType(into: progress.hostID), let typing, typing.requestID == progress.requestID, let proxy {
+        if own, canType(into: progress.hostID), var typing, typing.requestID == progress.requestID {
             let step = typing.live.update(progress.phrases, progress.partial)
-            if !step.type.isEmpty {
-                proxy.insertText(step.type)
-            }
-
+            type(step.type, noting: &typing.typed)
+            self.typing = typing
             preview = step.pending
         } else {
             preview = LiveText.join(progress.phrases, progress.partial)
@@ -385,16 +381,12 @@ final class KeyboardModel: ObservableObject {
             return
         }
 
-        let live = typing?.requestID == result.requestID
-            ? typing!.live
-            : DictationText.liveTyping(
-                textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
-        let rest = live.finish(result.phrases)
-        if !rest.isEmpty {
-            proxy.insertText(rest)
-        }
-
-        lastInsert = live.typed.isEmpty ? nil : live.typed
+        let own = typing?.requestID == result.requestID ? typing : nil
+        let live = own?.live ?? DictationText.liveTyping(
+            textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
+        var typed = own?.typed
+        type(live.finish(result.phrases), noting: &typed)
+        lastInsert = typed
         send(.ack(result.requestID, .inserted))
         notifyHaptic(.success)
     }
@@ -409,12 +401,38 @@ final class KeyboardModel: ObservableObject {
             preview = ""
         }
 
-        guard let typing, typing.requestID == requestID, let proxy, !typing.live.typed.isEmpty,
-              let count = TextUndo.deleteCount(inserted: typing.live.typed, before: proxy.documentContextBeforeInput)
-        else { return }
+        guard let typing, typing.requestID == requestID, let typed = typing.typed else { return }
+        if !takeBack(typed) {
+            notice = "The text around the cursor changed, so the words already typed were left."
+        }
+    }
+
+    /// Types `text` at the cursor. `typed` notes it, and where it went (the first time), so it can be taken back.
+    private func type(_ text: String, noting typed: inout TypedText?) {
+        guard !text.isEmpty, let controller else { return }
+        let proxy = controller.textDocumentProxy
+        if typed == nil {
+            typed = TypedText(
+                hostID: controller.hostID, before: proxy.documentContextBeforeInput,
+                after: proxy.documentContextAfterInput)
+        }
+
+        proxy.insertText(text)
+        typed?.append(text)
+    }
+
+    /// Deletes typed text if it's still right before the cursor, in the text box and place it was typed.
+    private func takeBack(_ typed: TypedText) -> Bool {
+        guard isAttached, let controller else { return false }
+        let proxy = controller.textDocumentProxy
+        guard let count = typed.deleteCount(
+            hostID: controller.hostID, before: proxy.documentContextBeforeInput, after: proxy.documentContextAfterInput)
+        else { return false }
         for _ in 0..<count {
             proxy.deleteBackward()
         }
+
+        return true
     }
 
     private func syncUndo() {
