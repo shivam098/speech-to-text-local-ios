@@ -752,6 +752,45 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertTrue(finishing.contains { $0.call == "transcribe" }, "\(engine.calls)")
         XCTAssertFalse(finishing.contains { $0.allowGPU }, "\(engine.calls)")
     }
+
+    /// "Dictate to clipboard" while the pad is dictating is refused, and the pad's dictation stays the app's (its
+    /// screen keeps its Stop and Cancel).
+    @MainActor
+    func testARefusedDictationInTheAppLeavesTheOneRunningAlone() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let flow = makeFlow()
+        let pad = Task { await flow.dictateInApp(source: HistoryStore.sourcePad, autoStop: false) }
+        try await wait("the pad's dictation") { flow.appDictation != nil }
+        let running = try XCTUnwrap(flow.appDictation)
+
+        let refused = await flow.dictateToClipboard()
+        XCTAssertEqual(refused.outcome, .failed)
+        XCTAssertEqual(refused.error, "Already dictating in the app.")
+        XCTAssertEqual(flow.appDictation, running)
+        XCTAssertEqual(flow.state.dictation?.requestID, running.requestID)
+
+        flow.stopAppDictation()
+        let result = await pad.value
+        XCTAssertEqual(result.requestID, running.requestID)
+        XCTAssertNil(flow.appDictation)
+    }
+
+    /// A dictation in the app whose audio can't start ends there, once, saying why.
+    @MainActor
+    func testADictationInTheAppThatCantStartEndsOnceSayingWhy() async throws {
+        let audio = root.appendingPathComponent("broken.wav")
+        try Data("not audio".utf8).write(to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let flow = makeFlow()
+
+        let result = await flow.dictateInApp(source: HistoryStore.sourcePad, autoStop: false)
+        XCTAssertEqual(result.outcome, .failed)
+        XCTAssertTrue(result.error?.hasPrefix("The microphone didn't start") == true, result.error ?? "no error")
+        XCTAssertNil(flow.appDictation)
+        XCTAssertNil(flow.state.dictation)
+    }
 }
 
 /// The stub, noting each call and whether it was allowed the GPU, as the engine on an iPhone would run it: set up

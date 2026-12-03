@@ -326,17 +326,19 @@ final class FlowController: ObservableObject {
         appSources[id] = source
         let result = await withCheckedContinuation { continuation in
             waiters[id] = continuation
-            appDictation = AppDictation(requestID: id, source: source)
             send(.command(.start(id, language: settings.language, hostID: nil), from: .app, now: Date()))
             guard machine.active?.progress.requestID == id else {
+                // Refused (the keyboard or another of the app's dictations is on), or failed as it started (no audio),
+                // which delivered it already: the one running, if any, stays as it is.
                 appSources[id] = nil
-                waiters[id] = nil
+                guard waiters.removeValue(forKey: id) != nil else { return }
                 let refused = machine.lastResult?.requestID == id ? machine.lastResult : nil
                 continuation.resume(returning: refused ?? DictationResult(
                     requestID: id, outcome: .failed, error: "Can't dictate right now.", finishedAt: Date()))
                 return
             }
 
+            appDictation = AppDictation(requestID: id, source: source)
             if autoStop {
                 stopAtPause(id)
             }
