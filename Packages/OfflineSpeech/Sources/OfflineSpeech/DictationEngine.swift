@@ -1,0 +1,171 @@
+import Foundation
+
+/// Offline dictation: loads one of the catalog's models and turns speech into text, on the device. One model is loaded
+/// at a time; its calls run one after another on the engine's own background queue, never on the caller's thread.
+///
+/// ```swift
+/// let engine = DictationEngine()                      // the app's bundled Models folder
+/// let model = SpeechModelCatalog.model(language: .hindiEnglish, tier: .fast)
+/// try await engine.load(model, allowGPU: true)
+/// let text = try await engine.transcribe(samples: audio, sampleRate: 48_000, options: TranscriptionOptions())
+/// ```
+public actor DictationEngine {
+    /// Where the models are: the folder given to `init`, else `SpeechModelCatalog.bundledModelsDirectory`.
+    public nonisolated let modelsDirectory: URL?
+
+    private let speech = SpeechQueue()
+    private let gate = AsyncGate()
+    private var current: LoadedModel?
+    private var generation = 0
+
+    /// Threads for a model: two thirds of the cores (4 on a 6-core iPhone), from 2 to 8.
+    static let threads = min(max(ProcessInfo.processInfo.activeProcessorCount * 2 / 3, 2), 8)
+
+    /// - Parameter modelsDirectory: The folder with the models, laid out as `scripts/fetch-models.sh` makes it; nil
+    ///   for the app's bundled ones (`SpeechModelCatalog.bundledModelsDirectory`).
+    public init(modelsDirectory: URL? = nil) {
+        self.modelsDirectory = modelsDirectory ?? SpeechModelCatalog.bundledModelsDirectory
+    }
+
+    /// The model `load` loaded, until `unload`.
+    public var loadedModel: SpeechModel? { current?.spec.model }
+
+    /// The loaded model runs on the GPU: a Hindi + English model loaded with `allowGPU`, on an iPhone (never in the
+    /// Simulator, whose Metal can't run whisper.cpp).
+    public var loadedModelUsesGPU: Bool { current?.usesGPU ?? false }
+
+    /// The catalog's models that are in `modelsDirectory`.
+    public nonisolated var installedModels: [SpeechModel] {
+        modelsDirectory.map { SpeechModelCatalog.installed(in: $0) } ?? []
+    }
+
+    /// Loads `model` (and the voice activity model) from `modelsDirectory`, replacing the loaded one. Loading the
+    /// loaded model again does nothing, unless `allowGPU` changes where a Hindi + English model runs: iOS doesn't let
+    /// an app in the background use the GPU, so load with `allowGPU: false` before going there. Throws
+    /// `DictationError.modelMissing` when a file isn't installed, `.engineFailure` when an engine rejects it and
+    /// `.cancelled` when the task is cancelled or `unload()` is called while it loads.
+    public func load(_ model: SpeechModel, allowGPU: Bool) async throws {
+        guard let spec = model.spec else { throw DictationError.modelMissing(model.id) }
+        try await acquire()
+        defer { gate.release() }
+        if let current, current.spec.id == spec.id, current.usesGPU == LoadedModel.usesGPU(spec, allowGPU: allowGPU) {
+            return
+        }
+
+        try await replace(spec, allowGPU: allowGPU)
+    }
+
+    /// Frees the loaded model (a stream still running keeps it until it's finished). A `load` in progress throws
+    /// `DictationError.cancelled`.
+    public func unload() {
+        current = nil
+        generation += 1
+    }
+
+    /// The text of a recording (mono, any sample rate), with the loaded model: cut at pauses into pieces the model
+    /// takes, as the Mac reads a dictation, then formatted as `options` say. Throws `DictationError.tooLong` past
+    /// `options.maxSeconds`, `.engineFailure` when no model is loaded or it fails, and `.cancelled` when the task is
+    /// cancelled. With `options.allowGPU` false, a model loaded for the GPU is loaded again for the CPU first.
+    public func transcribe(samples: [Float], sampleRate: Double, options: TranscriptionOptions) async throws -> String {
+        try await transcribeResult(samples: samples, sampleRate: sampleRate, options: options).text
+    }
+
+    /// `transcribe`, with the phrases the text was made from.
+    public func transcribeResult(samples: [Float], sampleRate: Double, options: TranscriptionOptions) async throws
+        -> DictationResult {
+        guard sampleRate.isFinite, sampleRate >= 1000 else {
+            throw DictationError.engineFailure("Unsupported sample rate: \(sampleRate) Hz.")
+        }
+
+        if options.maxSeconds > 0, Double(samples.count) / sampleRate > options.maxSeconds {
+            throw DictationError.tooLong
+        }
+
+        let loaded = try await ready(allowGPU: options.allowGPU)
+        let pipeline = TextPipeline(options, loaded.spec)
+        let job = Flag()
+        return try await speech.run(cancel: job) {
+            let audio = try Resampler.convert(samples, from: sampleRate)
+            let phrases = try loaded.phrases(audio, pipeline, cancel: job).filter { !$0.isEmpty }
+            let ended = pipeline.finalPhrases(phrases)
+            return DictationResult(text: pipeline.finalText(ended), phrases: ended)
+        }
+    }
+
+    /// A dictation from the microphone with the loaded model (see `DictationStream`). With `options.allowGPU` false,
+    /// a model loaded for the GPU is loaded again for the CPU first. Throws `DictationError.engineFailure` when no
+    /// model is loaded.
+    public func makeStream(options: TranscriptionOptions) async throws -> DictationStream {
+        let loaded = try await ready(allowGPU: options.allowGPU)
+        let stream = DictationStream(model: loaded, options: options, speech: speech)
+        try await speech.run { try stream.open() }
+        return stream
+    }
+
+    /// Starts ggml's one-time setup (its CPU and Metal backends) in the background and returns when it's done. The
+    /// first Hindi + English model or voice activity model in a process waits for it, so calling this at launch makes
+    /// the first `load` quicker. Optional.
+    public static func warmUp() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Ggml.warmUp { continuation.resume() }
+        }
+    }
+
+    /// The engines' versions, for an about screen: whisper.cpp, sherpa-onnx and ONNX Runtime.
+    public static var engineVersions: [String: String] {
+        [
+            "whisper.cpp": WhisperRecognizer.version,
+            "sherpa-onnx": Sherpa.version,
+            "onnxruntime": Sherpa.onnxruntimeVersion,
+        ]
+    }
+
+    // MARK: Private
+
+    /// The loaded model, waiting for a load in progress; loaded again for the CPU when the GPU isn't allowed.
+    private func ready(allowGPU: Bool) async throws -> LoadedModel {
+        try await acquire()
+        defer { gate.release() }
+        guard let model = current else {
+            throw DictationError.engineFailure("No speech model is loaded: call load(_:allowGPU:) first.")
+        }
+
+        if model.usesGPU && !allowGPU {
+            try await replace(model.spec, allowGPU: false)
+            if let current {
+                return current
+            }
+
+            throw DictationError.cancelled
+        }
+
+        return model
+    }
+
+    /// With the gate held: drops the loaded model and loads `spec`.
+    private func replace(_ spec: ModelSpec, allowGPU: Bool) async throws {
+        guard let directory = modelsDirectory else {
+            throw DictationError.modelMissing(spec.id)
+        }
+
+        current = nil
+        generation += 1
+        let mine = generation
+        let threads = Self.threads
+        let loaded = try await speech.run {
+            try LoadedModel.load(spec, from: directory, useGPU: allowGPU, threads: threads)
+        }
+
+        // `unload()` was called meanwhile.
+        guard generation == mine else { throw DictationError.cancelled }
+        current = loaded
+    }
+
+    private func acquire() async throws {
+        do {
+            try await gate.acquire()
+        } catch {
+            throw DictationError.cancelled
+        }
+    }
+}
