@@ -291,6 +291,49 @@ final class FlowSessionMachineTests: XCTestCase {
         XCTAssertEqual(m.snapshot.results, [])
     }
 
+    func testAPausedSessionKeepsWhatWasSaidAndTakesNoDictationUntilItResumes() {
+        var m = readyMachine()
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: at(1)), from: .keyboard, now: at(1)))
+        let reason = "Paused: another app is using the microphone."
+        XCTAssertEqual(
+            m.handle(.paused(reason: reason, now: at(2))), [.finishRecording(requestID: id), .publish(.state)])
+        XCTAssertEqual(m.phase, .transcribing)
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["Hi."], text: "Hi.", hostID: "d", finishedAt: at(3))
+        XCTAssertEqual(m.handle(.finished(result, now: at(3))), [.deliver(result, owner: .keyboard), .publish(.result)])
+        XCTAssertEqual(m.phase, .paused)
+        XCTAssertEqual(m.snapshot.message, reason)
+        XCTAssertTrue(m.needsAudio, "the session still wants the microphone back")
+
+        let refused = UUID()
+        XCTAssertEqual(
+            m.handle(.command(.start(refused, language: .english, hostID: "d", at: at(4)), from: .keyboard, now: at(4))),
+            [.publish(.result)])
+        XCTAssertEqual(m.snapshot.result(for: refused)?.error, reason)
+        let pad = UUID()
+        _ = m.handle(.command(.start(pad, language: .english, hostID: nil, at: at(4)), from: .app, now: at(4)))
+        XCTAssertEqual(m.lastResult?.requestID, pad)
+        XCTAssertEqual(m.lastResult?.outcome, .failed)
+        XCTAssertNil(m.active)
+
+        XCTAssertEqual(m.handle(.resumed(now: at(5))), [.publish(.state)])
+        XCTAssertEqual(m.phase, .ready)
+        XCTAssertNil(m.snapshot.message)
+        let next = UUID()
+        XCTAssertEqual(
+            m.handle(.command(.start(next, language: .english, hostID: "d", at: at(6)), from: .keyboard, now: at(6))),
+            [.beginRecording(requestID: next, language: .english), .publish(.state)])
+    }
+
+    func testStartingAPausedSessionTriesTheMicrophoneAgain() {
+        var m = readyMachine()
+        _ = m.handle(.paused(reason: "Paused: the microphone stopped.", now: at(1)))
+        XCTAssertEqual(m.handle(.startSession(now: at(2))), [.prepareSession, .publish(.state)])
+        XCTAssertEqual(m.handle(.sessionReady(now: at(3))), [.publish(.state)])
+        XCTAssertEqual(m.phase, .ready)
+    }
+
     func testAKeyboardCanOnlyStopOrCancelItsOwnDictations() {
         var m = readyMachine()
         let pad = UUID()

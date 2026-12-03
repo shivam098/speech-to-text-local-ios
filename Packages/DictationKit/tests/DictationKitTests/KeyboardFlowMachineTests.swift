@@ -219,6 +219,27 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(k.state, .ready)
     }
 
+    func testAPausedSessionTakesNoDictationUntilTheMicrophoneIsBack() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(1))
+        _ = k.handle(.snapshot(snapshot(.listening, heartbeat: 1, dictation: progress), now: at(1)))
+        // A call: the app writes what was said, then pauses.
+        _ = k.handle(.snapshot(snapshot(.transcribing, heartbeat: 2, dictation: progress), now: at(2)))
+        XCTAssertEqual(k.state, .finishing(requestID: id, since: at(2)))
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["Hi."], text: "Hi.", hostID: "doc", finishedAt: at(3))
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.paused, heartbeat: 3, result: result), now: at(3))),
+            [.deliver(result, insert: true)])
+        XCTAssertEqual(k.state, .paused)
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: at(4))), [])
+        XCTAssertEqual(k.state, .paused)
+
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 5), now: at(5))), [])
+        XCTAssertEqual(k.state, .ready)
+    }
+
     func testTheKeyboardFindsItsResultAmongOthers() throws {
         var k = readyKeyboard()
         let id = try startDictation(&k, at: 1)

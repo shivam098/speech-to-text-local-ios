@@ -12,6 +12,9 @@ public enum FlowPhase: String, Codable, Sendable {
     case listening
     /// The dictation was stopped and is being transcribed.
     case transcribing
+    /// The session is on, but the microphone isn't (a call, Siri, or it stopped and couldn't be restarted): no dictation
+    /// starts until it's back. The snapshot's `message` says why.
+    case paused
 }
 
 /// Keyboard → app. Each command is a file in the inbox plus a Darwin notification (`FlowSignal`).

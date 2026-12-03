@@ -129,7 +129,8 @@ struct SessionView: View {
     }
 }
 
-/// The session as it is: off, starting, on (the microphone is on, so iOS shows its indicator), listening or writing.
+/// The session as it is: off, starting, on (the microphone is on, so iOS shows its indicator), listening, writing or
+/// paused (the microphone stopped: a call, Siri).
 struct SessionCard: View {
     @EnvironmentObject private var flow: FlowController
 
@@ -204,13 +205,14 @@ struct SessionCard: View {
         case .ready: return "Session on"
         case .listening: return "Listening"
         case .transcribing: return "Writing…"
+        case .paused: return "Paused"
         }
     }
 
     private var dotColor: Color {
         switch phase {
         case .off: return .secondary
-        case .starting: return .yellow
+        case .starting, .paused: return .yellow
         case .ready: return .green
         case .listening, .transcribing: return .orange
         }
@@ -252,6 +254,18 @@ struct SessionCard: View {
                         .font(.footnote)
                         .foregroundStyle(.orange)
                 }
+            case .paused:
+                Text(flow.state.message ?? "The microphone is paused.")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("session.paused")
+                Text("No dictation starts until the microphone is back. It comes back on its own after a call or Siri.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("Try the microphone again") {
+                    flow.startSession()
+                }
+                .accessibilityIdentifier("session.resume")
             case .listening, .transcribing:
                 if flow.isEnding {
                     Text("The microphone is off. The last dictation is being written; then the session ends.")

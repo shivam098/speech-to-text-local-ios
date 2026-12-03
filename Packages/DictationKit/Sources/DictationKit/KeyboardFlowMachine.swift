@@ -12,6 +12,8 @@ public enum KeyboardFlowState: Equatable, Sendable {
     case sessionStarting
     /// The mic key starts a dictation.
     case ready
+    /// The session is on, but its microphone is paused (a call, Siri, or it stopped): no dictation until it's back.
+    case paused
     /// The app is dictating on its own (the dictation pad, "Dictate to clipboard"): the microphone is busy, and this
     /// keyboard can neither stop that dictation nor get its text.
     case appDictating
@@ -210,7 +212,7 @@ public struct KeyboardFlowMachine: Sendable {
                 // The app no longer has it and gave no result for it: lost (the app restarted).
                 message = "That dictation was lost."
                 delivered.insert(id)
-                state = snap.phase == .off ? .noSession : .ready
+                state = resting(snap)
                 return []
             }
 
@@ -221,14 +223,10 @@ public struct KeyboardFlowMachine: Sendable {
 
             return emit(progress)
 
-        case .checking, .noSession, .sessionStarting, .ready, .appDictating:
+        case .checking, .noSession, .sessionStarting, .ready, .appDictating, .paused:
             switch snap.phase {
-            case .off:
-                state = .noSession
-            case .starting:
-                state = .sessionStarting
-            case .ready:
-                state = .ready
+            case .off, .starting, .ready, .paused:
+                state = resting(snap)
             case .listening, .transcribing:
                 guard let progress = snap.dictation else {
                     state = .ready
@@ -258,9 +256,19 @@ public struct KeyboardFlowMachine: Sendable {
         }
     }
 
+    /// Where the keyboard waits between dictations, as the snapshot has it.
+    private func resting(_ snap: FlowSnapshot) -> KeyboardFlowState {
+        switch snap.phase {
+        case .off: return .noSession
+        case .starting: return .sessionStarting
+        case .paused: return .paused
+        case .ready, .listening, .transcribing: return .ready
+        }
+    }
+
     private mutating func finish(with result: DictationResult, snap: FlowSnapshot) -> [KeyboardFlowEffect] {
         let id = result.requestID
-        state = snap.phase == .off ? .noSession : .ready
+        state = resting(snap)
         guard !delivered.contains(id) else { return [] }
         delivered.insert(id)
         switch result.outcome {
@@ -310,7 +318,7 @@ public struct KeyboardFlowMachine: Sendable {
             // Cancelled for when the app catches up, so it can't start recording with nobody waiting.
             delivered.insert(id)
             return gaveUp(now: now) + [.send(.cancel(id, at: now))]
-        case .ready, .sessionStarting, .appDictating:
+        case .ready, .sessionStarting, .appDictating, .paused:
             // Ask once: the app may only have been slow to write its heartbeat.
             state = .checking(since: now)
             return [.send(.ping(at: now))]

@@ -83,6 +83,8 @@ final class FlowController: ObservableObject {
     /// Dictations stopped whose last words are still on their way from the microphone.
     private var collectingFinalAudio: Set<UUID> = []
     private(set) var isAppActive = true
+    /// How long after losing the microphone it's tried again.
+    var inputRetryDelay: TimeInterval = 1
 
     static let micOffMessage = "Microphone access is off. Turn it on in Settings › Speech To Text Local."
 
@@ -697,26 +699,38 @@ final class FlowController: ObservableObject {
         waiters.removeValue(forKey: result.requestID)?.resume(returning: result)
     }
 
-    private func interrupted(_ event: AudioPipeline.Interruption) {
+    /// The microphone stopped: what was said so far is finished and kept, and the session takes no dictation until
+    /// the microphone is back (`FlowPhase.paused`).
+    func interrupted(_ event: AudioPipeline.Interruption) {
         switch event {
         case .began:
             Log.audio.info("interrupted")
-            if let active = machine.active, !active.stopping {
-                // A call or Siri took the microphone: what was said so far is finished and kept.
-                send(.command(.stop(active.progress.requestID), from: active.owner, now: Date()))
+            send(.paused(reason: "Paused: another app is using the microphone.", now: Date()))
+        case .inputLost(let reason):
+            Log.audio.error("lost the microphone: \(reason, privacy: .public)")
+            send(.paused(reason: "Paused: the microphone stopped. \(reason)", now: Date()))
+            // Tried once more when the new route has settled; then the session ends.
+            let session = machine.session?.id
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64((self?.inputRetryDelay ?? 1) * 1_000_000_000))
+                guard let self, session != nil, self.machine.session?.id == session,
+                      self.machine.session?.pausedReason != nil else { return }
+                self.resumeAudio()
             }
-
-            send(.status("Paused: another app is using the microphone."))
         case .ended, .servicesReset:
-            guard machine.needsAudio else { return }
-            do {
-                try audio.restart()
-                send(.status(nil))
-            } catch {
-                Log.audio.error("couldn't resume: \(error.localizedDescription, privacy: .public)")
-                if machine.session != nil {
-                    send(.endSession(.interrupted, now: Date()))
-                }
+            resumeAudio()
+        }
+    }
+
+    private func resumeAudio() {
+        guard machine.needsAudio else { return }
+        do {
+            try audio.restart()
+            send(.resumed(now: Date()))
+        } catch {
+            Log.audio.error("couldn't resume: \(error.localizedDescription, privacy: .public)")
+            if machine.session != nil {
+                send(.endSession(.interrupted, now: Date()))
             }
         }
     }

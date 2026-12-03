@@ -19,6 +19,11 @@ public enum FlowEvent: Equatable, Sendable {
     case sessionReady(now: Date)
     case sessionFailed(message: String, now: Date)
     case endSession(FlowEndReason, now: Date)
+    /// The microphone stopped (a call or Siri took it, or it couldn't be restarted): the dictation being recorded is
+    /// finished with what was heard, and none starts until `resumed`.
+    case paused(reason: String, now: Date)
+    /// The microphone is back.
+    case resumed(now: Date)
     case command(FlowCommand, from: DictationOwner, now: Date)
     case level(Float, now: Date)
     case progress(requestID: UUID, phrases: [String], partial: String, now: Date)
@@ -58,6 +63,8 @@ public struct FlowSessionMachine: Sendable {
         public let id: UUID
         public let startedAt: Date
         public var ready: Bool
+        /// Why the microphone is paused (`FlowPhase.paused`), nil while it runs.
+        public var pausedReason: String? = nil
     }
 
     public struct Active: Equatable, Sendable {
@@ -107,7 +114,7 @@ public struct FlowSessionMachine: Sendable {
     public var phase: FlowPhase {
         guard let session else { return .off }
         guard session.ready else { return .starting }
-        guard let active else { return .ready }
+        guard let active else { return session.pausedReason == nil ? .ready : .paused }
         return active.stopping ? .transcribing : .listening
     }
 
@@ -139,7 +146,7 @@ public struct FlowSessionMachine: Sendable {
             engineName: engineName,
             dictation: active?.progress,
             results: keyboardResults,
-            message: message)
+            message: session?.pausedReason ?? message)
     }
 
     public mutating func handle(_ event: FlowEvent) -> [FlowEffect] {
@@ -148,8 +155,9 @@ public struct FlowSessionMachine: Sendable {
             heartbeat = now
             lastActivity = now
             if session != nil {
-                guard endAfterDictation != nil else { return [.publish(.state)] }
-                // Started again while it was ending (the microphone may be off already): it stays on.
+                guard endAfterDictation != nil || session?.pausedReason != nil else { return [.publish(.state)] }
+                // Started again while it was ending (the microphone may be off already) or paused: the microphone is
+                // turned on again.
                 endAfterDictation = nil
                 message = nil
                 return [.prepareSession, .publish(.state)]
@@ -162,6 +170,7 @@ public struct FlowSessionMachine: Sendable {
         case .sessionReady(let now):
             guard session != nil else { return [] }
             session?.ready = true
+            session?.pausedReason = nil
             heartbeat = now
             lastActivity = now
             message = nil
@@ -189,6 +198,26 @@ public struct FlowSessionMachine: Sendable {
             }
 
             return end(reason, now: now)
+
+        case .paused(let reason, let now):
+            heartbeat = now
+            var effects: [FlowEffect] = []
+            if let active, !active.stopping {
+                // What was said until the microphone stopped is still written and kept.
+                self.active?.stopping = true
+                lastActivity = now
+                effects.append(.finishRecording(requestID: active.progress.requestID))
+            }
+
+            guard session != nil else { return effects }
+            session?.pausedReason = reason
+            return effects + [.publish(.state)]
+
+        case .resumed(let now):
+            guard session?.pausedReason != nil else { return [] }
+            session?.pausedReason = nil
+            heartbeat = now
+            return [.publish(.state)]
 
         case .command(let command, let owner, let now):
             return handle(command, from: owner, now: now)
@@ -283,6 +312,10 @@ public struct FlowSessionMachine: Sendable {
                 let error = session == nil ? nil : "The session is still starting."
                 return reject(
                     requestID, outcome: session == nil ? .noSession : .failed, error: error, owner: owner, now: now)
+            }
+
+            if let reason = session?.pausedReason {
+                return reject(requestID, outcome: .failed, error: reason, owner: owner, now: now)
             }
 
             if let active {

@@ -101,6 +101,7 @@ struct KeyboardView: View {
 
             return model.modelLabel
         case .appDictating: return "Dictating in the app…"
+        case .paused: return model.snapshot?.message ?? "Paused"
         case .starting: return "Starting…"
         case .listening: return "Listening · \(model.language.title)"
         case .finishing: return "Writing…"
@@ -201,6 +202,21 @@ struct KeyboardView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dictate")
                 .accessibilityIdentifier("kb.mic")
+            }
+
+        case .paused:
+            VStack(spacing: 6) {
+                pendingChip
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 76, height: 76)
+                    .background(Circle().fill(Keys.special))
+                    .accessibilityLabel("Dictation is paused")
+                    .accessibilityIdentifier("kb.paused")
+                Text("Dictation starts again when the microphone is back.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
         case .appDictating:

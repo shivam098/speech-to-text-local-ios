@@ -126,12 +126,13 @@ protocol AudioSource: AnyObject {
 }
 
 /// The microphone, through AVAudioEngine, converted to 16 kHz mono. Restarted when the route changes (headphones in
-/// or out).
+/// or out); `onInputLost` (on the main thread) says when that fails.
 final class MicrophoneSource: AudioSource {
     let usesMicrophone = true
     private var engine = AVAudioEngine()
     private var tap: SampleTap?
     private var observer: NSObjectProtocol?
+    var onInputLost: ((String) -> Void)?
     private static let format = AVAudioFormat(
         commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
 
@@ -146,7 +147,12 @@ final class MicrophoneSource: AudioSource {
             ) { [weak self] note in
                 guard let self, (note.object as? AVAudioEngine) === self.engine, self.tap != nil else { return }
                 Log.audio.info("audio route changed: restarting the microphone")
-                try? self.startEngine()
+                do {
+                    try self.startEngine()
+                } catch {
+                    Log.audio.error("the microphone didn't restart: \(error.localizedDescription, privacy: .public)")
+                    self.onInputLost?(error.localizedDescription)
+                }
             }
         }
     }
@@ -328,6 +334,8 @@ final class AudioPipeline {
         case began
         case ended(shouldResume: Bool)
         case servicesReset
+        /// The microphone stopped on its own: it couldn't be restarted after the route changed.
+        case inputLost(String)
     }
 
     let tap = SampleTap()
@@ -380,6 +388,9 @@ final class AudioPipeline {
             return
         }
 
+        // One that stopped on its own (an interruption, a lost input) is replaced.
+        source?.stop()
+        source = nil
         let session = AVAudioSession.sharedInstance()
         #if DEBUG
         if let url = Self.testAudioURL {
@@ -397,6 +408,10 @@ final class AudioPipeline {
             .playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP])
         try session.setActive(true)
         let mic = MicrophoneSource()
+        mic.onInputLost = { [weak self] reason in
+            MainActor.assumeIsolated { self?.onInterruption?(.inputLost(reason)) }
+        }
+
         try mic.start(into: tap)
         source = mic
     }

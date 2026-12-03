@@ -525,6 +525,41 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(flow.lastEnd, .user)
     }
 
+    /// The microphone stopping mid-dictation (a route change it couldn't be restarted after): what was said is still
+    /// written, the session takes no dictation while paused, and it's back once the microphone is.
+    @MainActor
+    func testLosingTheMicrophoneKeepsWhatWasSaidAndPausesUntilItsBack() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let flow = makeFlow(engine: WatchingEngine())
+        flow.inputRetryDelay = 2
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        flow.startSession()
+        try await wait("the session") { mailbox.readSnapshot()?.phase == .ready }
+
+        let id = UUID()
+        try mailbox.send(.start(id, language: .english, hostID: "notes"))
+        flow.drainInbox()
+        try await wait("listening") { mailbox.readSnapshot()?.phase == .listening }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+
+        flow.interrupted(.inputLost("No input."))
+        try await wait("the result") { mailbox.readSnapshot()?.result(for: id) != nil }
+        XCTAssertEqual(mailbox.readSnapshot()?.result(for: id)?.outcome, .text, "what was said is kept")
+        XCTAssertEqual(mailbox.readSnapshot()?.phase, .paused)
+        XCTAssertEqual(mailbox.readSnapshot()?.message, "Paused: the microphone stopped. No input.")
+
+        let refused = UUID()
+        try mailbox.send(.start(refused, language: .english, hostID: "notes"))
+        flow.drainInbox()
+        XCTAssertEqual(mailbox.readSnapshot()?.result(for: refused)?.outcome, .failed)
+
+        try await wait("the microphone back") { mailbox.readSnapshot()?.phase == .ready }
+        XCTAssertTrue(flow.micActive)
+        flow.endSession()
+    }
+
     /// "End dictation session" during a keyboard dictation: the microphone goes off once its audio is in, the text is
     /// still written and kept, then the session ends.
     @MainActor
