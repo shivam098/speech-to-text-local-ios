@@ -35,15 +35,9 @@ struct ModelPickerView: View {
 
             Section {
                 LabeledContent("Engine", value: flow.engine.name)
-                if flow.engine.isStub {
-                    Text("This build has no speech models yet, so a stand-in engine types sample sentences. The offline models are added to the app when the engine is built in.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("The models are part of the app: nothing is downloaded and nothing you say leaves this iPhone. In the background a model runs on the CPU, as iOS requires.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                Text("The models are part of the app: nothing is downloaded and nothing you say leaves this iPhone. In the app, the Hindi + English models use the GPU; the keyboard's dictations run while the app is in the background, where iOS allows only the CPU, so they're slower.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
         .navigationTitle("Speech models")
@@ -71,6 +65,11 @@ struct ModelPickerView: View {
                     Text(tier.summary(for: language))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if let warning = model?.memoryWarning(physicalMemory: ProcessInfo.processInfo.physicalMemory) {
+                        Label(warning, systemImage: "memorychip")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
 
                 Spacer()
@@ -81,7 +80,7 @@ struct ModelPickerView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Text(installed ? "Built in" : flow.engine.isStub ? "Stand-in" : "Missing")
+                    Text(installed ? "Built in" : "Missing")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(installed ? Color.green : Color.orange)
                 }

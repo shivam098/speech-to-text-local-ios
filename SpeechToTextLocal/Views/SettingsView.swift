@@ -104,6 +104,10 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.setup")
                     LabeledContent("Engine", value: flow.engine.name)
                     LabeledContent("Version", value: Self.version)
+                    NavigationLink("Acknowledgements") {
+                        AcknowledgementsView()
+                    }
+                    .accessibilityIdentifier("settings.acknowledgements")
                     #if DEBUG
                     LabeledContent("Test audio", value: AudioPipeline.testAudioURL?.lastPathComponent ?? "Off (microphone)")
                     #endif

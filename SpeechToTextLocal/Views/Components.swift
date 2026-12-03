@@ -113,8 +113,9 @@ extension SpeechTier {
         case (.english, .fast): return "Quick and light. The default."
         case (.english, .live): return "Streams word by word while you speak."
         case (.english, .accurate): return "Best for long or technical dictation. Slower."
-        case (.hindiEnglish, .fast): return "Quick Hinglish, typed in Roman letters."
-        case (.hindiEnglish, .accurate): return "Better with mixed Hindi and English. Much slower."
+        case (.hindiEnglish, .fast): return "Quick Hinglish, typed in Roman letters. Best for the keyboard."
+        case (.hindiEnglish, .accurate):
+            return "Better with mixed Hindi and English, but much slower, and slower still when used from the keyboard. You see the fast model's words while you speak; the text comes when you stop."
         case (.hindiEnglish, .live): return "Uses the fast model."
         }
     }
