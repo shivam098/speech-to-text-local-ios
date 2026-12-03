@@ -1,0 +1,304 @@
+import Foundation
+
+/// What the keyboard shows.
+public enum KeyboardFlowState: Equatable, Sendable {
+    /// Without Full Access the keyboard can't reach the App Group: it explains how to turn it on.
+    case needsFullAccess
+    /// The app's heartbeat is old: a ping was sent, waiting for the app to answer.
+    case checking(since: Date)
+    /// No session (or the app is gone): "Start session" opens the app.
+    case noSession
+    /// The session is starting in the app.
+    case sessionStarting
+    /// The mic key starts a dictation.
+    case ready
+    /// Start was sent; waiting for the app to start recording.
+    case starting(requestID: UUID, since: Date)
+    case listening(requestID: UUID)
+    /// Stop was sent (or the app finished it at the length limit); waiting for the text.
+    case finishing(requestID: UUID, since: Date)
+
+    public var requestID: UUID? {
+        switch self {
+        case .starting(let id, _), .listening(let id), .finishing(let id, _): return id
+        default: return nil
+        }
+    }
+
+    /// A dictation is in progress: ✓ and ✕ are shown, the other keys aren't.
+    public var isDictating: Bool { requestID != nil }
+}
+
+public enum KeyboardFlowEvent: Equatable, Sendable {
+    /// The keyboard was shown in a text box (`hostID`: its document identifier).
+    case appeared(hasFullAccess: Bool, hostID: String?, now: Date)
+    /// The snapshot as just read (after a signal or the poll); nil when there's none.
+    case snapshot(FlowSnapshot?, now: Date)
+    case micTapped(language: SpeechLanguage, now: Date)
+    case doneTapped(now: Date)
+    case cancelTapped(now: Date)
+    case startSessionTapped
+    case tick(now: Date)
+}
+
+public enum KeyboardFlowEffect: Equatable, Sendable {
+    case send(FlowCommand)
+    /// Opens the app (the responder chain's openURL).
+    case openApp(URL)
+    /// The dictation's progress. `own`: this keyboard started it in this text box, so finished phrases may be typed.
+    case progress(DictationProgress, own: Bool)
+    /// The dictation is over. `insert`: type it here (this keyboard started it, in this text box); otherwise it's kept
+    /// in History and offered as "Insert here".
+    case deliver(DictationResult, insert: Bool)
+    /// ✕: take back whatever this dictation typed while it was spoken.
+    case discardTyped(requestID: UUID)
+}
+
+/// The keyboard's side of the flow session, without any I/O. It never records: the app does, while a session runs.
+/// Start must be acknowledged (the snapshot shows the dictation) within `FlowTiming.startAckTimeout`; the text is
+/// awaited while the app's heartbeat stays fresh, at most `FlowTiming.resultTimeout`. A dictation the app is recording
+/// for another keyboard (the keyboard was closed and opened again, maybe in another app) is taken over: its ✓ and ✕
+/// work here, but its text is only typed in the text box it was started in.
+public struct KeyboardFlowMachine: Sendable {
+    public private(set) var state: KeyboardFlowState
+    public private(set) var message: String?
+    public private(set) var snapshot: FlowSnapshot?
+    public private(set) var hostID: String?
+    /// The dictation this keyboard started (it may type into its text box).
+    public private(set) var ownRequestID: UUID?
+    /// Results already handed over, so a result read again is never typed twice.
+    private var delivered: Set<UUID> = []
+    /// The last progress handed over: the poll rereads the snapshot, and only changes are passed on.
+    private var lastProgress: KeyboardFlowEffect?
+
+    public init(now: Date) {
+        state = .checking(since: now)
+    }
+
+    public mutating func handle(_ event: KeyboardFlowEvent) -> [KeyboardFlowEffect] {
+        switch event {
+        case .appeared(let hasFullAccess, let host, let now):
+            hostID = host
+            guard hasFullAccess else {
+                state = .needsFullAccess
+                return []
+            }
+
+            if state.isDictating {
+                return refresh(now: now)
+            }
+
+            // Shown again: check the session from now, asking the app if its heartbeat is old.
+            message = nil
+            state = .checking(since: now)
+            if snapshot?.isAlive(at: now) == true {
+                return refresh(now: now)
+            }
+
+            return [.send(.ping(at: now))] + refresh(now: now)
+
+        case .snapshot(let snap, let now):
+            snapshot = snap
+            return refresh(now: now)
+
+        case .micTapped(let language, let now):
+            switch state {
+            case .ready:
+                let id = UUID()
+                ownRequestID = id
+                message = nil
+                state = .starting(requestID: id, since: now)
+                return [.send(.start(id, language: language, hostID: hostID, at: now))]
+            case .noSession:
+                return [.openApp(FlowURL.startSession)]
+            default:
+                // Extra taps while a dictation runs are ignored.
+                return []
+            }
+
+        case .doneTapped(let now):
+            switch state {
+            case .starting(let id, _), .listening(let id):
+                state = .finishing(requestID: id, since: now)
+                return [.send(.stop(id, at: now))]
+            default:
+                return []
+            }
+
+        case .cancelTapped(let now):
+            guard let id = state.requestID else { return [] }
+            delivered.insert(id)
+            state = snapshot?.hasLiveSession(at: now) == true ? .ready : .noSession
+            message = nil
+            return [.send(.cancel(id, at: now)), .discardTyped(requestID: id)]
+
+        case .startSessionTapped:
+            return [.openApp(FlowURL.startSession)]
+
+        case .tick(let now):
+            return timeouts(now: now)
+        }
+    }
+
+    private mutating func refresh(now: Date) -> [KeyboardFlowEffect] {
+        if state == .needsFullAccess {
+            return []
+        }
+
+        guard let snap = snapshot, snap.isAlive(at: now) else {
+            return appGone(now: now)
+        }
+
+        // A result for the dictation in progress (or one this keyboard is still owed).
+        if let result = snap.lastResult, let id = state.requestID, result.requestID == id {
+            return finish(with: result, snap: snap)
+        }
+
+        switch state {
+        case .needsFullAccess:
+            return []
+
+        case .starting(let id, _):
+            if let progress = snap.dictation, progress.requestID == id {
+                state = snap.phase == .transcribing ? .finishing(requestID: id, since: now) : .listening(requestID: id)
+                return emit(progress)
+            }
+
+            return []
+
+        case .listening(let id), .finishing(let id, _):
+            guard let progress = snap.dictation, progress.requestID == id else {
+                // The app no longer has it and gave no result for it: lost (the app restarted).
+                message = "That dictation was lost."
+                delivered.insert(id)
+                state = snap.phase == .off ? .noSession : .ready
+                return []
+            }
+
+            if snap.phase == .transcribing, case .listening = state {
+                // Finished by the app (the length limit, or the session ending).
+                state = .finishing(requestID: id, since: now)
+            }
+
+            return emit(progress)
+
+        case .checking, .noSession, .sessionStarting, .ready:
+            switch snap.phase {
+            case .off:
+                state = .noSession
+            case .starting:
+                state = .sessionStarting
+            case .ready:
+                state = .ready
+            case .listening, .transcribing:
+                guard let progress = snap.dictation else {
+                    state = .ready
+                    return []
+                }
+
+                if delivered.contains(progress.requestID) {
+                    // Cancelled here; the app hasn't caught up yet.
+                    state = .ready
+                    return []
+                }
+
+                // Taken over: started by another keyboard, or by this one before it was closed.
+                state = snap.phase == .listening
+                    ? .listening(requestID: progress.requestID)
+                    : .finishing(requestID: progress.requestID, since: now)
+                return emit(progress)
+            }
+
+            return []
+        }
+    }
+
+    private mutating func finish(with result: DictationResult, snap: FlowSnapshot) -> [KeyboardFlowEffect] {
+        let id = result.requestID
+        state = snap.phase == .off ? .noSession : .ready
+        guard !delivered.contains(id) else { return [] }
+        delivered.insert(id)
+        switch result.outcome {
+        case .text:
+            message = nil
+            let insert = id == ownRequestID && result.hostID != nil && result.hostID == hostID
+            return [.deliver(result, insert: insert)]
+        case .empty:
+            message = "Didn't hear anything."
+            return []
+        case .cancelled:
+            message = nil
+            return [.discardTyped(requestID: id)]
+        case .failed:
+            message = result.error ?? "Dictation failed."
+            return []
+        case .noSession:
+            state = .noSession
+            message = "Start a session first."
+            return []
+        }
+    }
+
+    private mutating func appGone(now: Date) -> [KeyboardFlowEffect] {
+        switch state {
+        case .needsFullAccess, .noSession:
+            return []
+        case .checking(let since):
+            if now.timeIntervalSince(since) < FlowTiming.pingTimeout {
+                return []
+            }
+
+            state = .noSession
+            return []
+        case .listening, .finishing, .starting:
+            message = "The app stopped. Start a session again."
+            state = .noSession
+            return []
+        case .ready, .sessionStarting:
+            // Ask once: the app may only have been slow to write its heartbeat.
+            state = .checking(since: now)
+            return [.send(.ping(at: now))]
+        }
+    }
+
+    private mutating func timeouts(now: Date) -> [KeyboardFlowEffect] {
+        switch state {
+        case .checking, .listening:
+            return refresh(now: now)
+        case .starting(let id, let since):
+            if now.timeIntervalSince(since) >= FlowTiming.startAckTimeout {
+                message = "The app didn't answer."
+                delivered.insert(id)
+                state = snapshot?.hasLiveSession(at: now) == true ? .ready : .noSession
+                return [.send(.cancel(id, at: now))]
+            }
+
+            return refresh(now: now)
+        case .finishing(let id, let since):
+            if now.timeIntervalSince(since) >= FlowTiming.resultTimeout {
+                message = "The text didn't arrive in time. It will be in History."
+                delivered.insert(id)
+                state = snapshot?.hasLiveSession(at: now) == true ? .ready : .noSession
+                return []
+            }
+
+            return refresh(now: now)
+        default:
+            return refresh(now: now)
+        }
+    }
+
+    private mutating func emit(_ progress: DictationProgress) -> [KeyboardFlowEffect] {
+        let effect = KeyboardFlowEffect.progress(progress, own: isOwn(progress))
+        if effect == lastProgress {
+            return []
+        }
+
+        lastProgress = effect
+        return [effect]
+    }
+
+    private func isOwn(_ progress: DictationProgress) -> Bool {
+        progress.requestID == ownRequestID && progress.hostID != nil && progress.hostID == hostID
+    }
+}

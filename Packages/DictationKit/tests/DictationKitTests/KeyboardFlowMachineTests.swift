@@ -1,0 +1,265 @@
+import XCTest
+@testable import DictationKit
+
+final class KeyboardFlowMachineTests: XCTestCase {
+    private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func at(_ seconds: TimeInterval) -> Date { t0.addingTimeInterval(seconds) }
+
+    private func snapshot(
+        _ phase: FlowPhase,
+        heartbeat: TimeInterval = 0,
+        dictation: DictationProgress? = nil,
+        result: DictationResult? = nil
+    ) -> FlowSnapshot {
+        FlowSnapshot(
+            sessionID: phase == .off ? nil : UUID(), phase: phase, heartbeat: at(heartbeat), language: .english,
+            modelLabel: "English", engineName: "Test", dictation: dictation, lastResult: result)
+    }
+
+    /// The commands sent (their ids are random).
+    private func sent(_ effects: [KeyboardFlowEffect]) -> [FlowCommand] {
+        effects.compactMap {
+            if case .send(let command) = $0 { return command }
+            return nil
+        }
+    }
+
+    /// A keyboard shown in text box "doc" with a ready session.
+    private func readyKeyboard(heartbeat: TimeInterval = 0) -> KeyboardFlowMachine {
+        var k = KeyboardFlowMachine(now: at(heartbeat))
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: heartbeat), now: at(heartbeat)))
+        _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: at(heartbeat)))
+        return k
+    }
+
+    /// Starts a dictation and returns its request id.
+    private func startDictation(_ k: inout KeyboardFlowMachine, at now: TimeInterval) throws -> UUID {
+        let start = try XCTUnwrap(sent(k.handle(.micTapped(language: .english, now: at(now)))).first)
+        XCTAssertEqual(start.kind, .start)
+        return try XCTUnwrap(start.requestID)
+    }
+
+    func testWithoutFullAccessItOnlyExplains() {
+        var k = KeyboardFlowMachine(now: t0)
+        XCTAssertEqual(k.handle(.appeared(hasFullAccess: false, hostID: "doc", now: t0)), [])
+        XCTAssertEqual(k.state, .needsFullAccess)
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready), now: t0)), [])
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: t0)), [])
+        XCTAssertEqual(k.state, .needsFullAccess)
+
+        // Full Access turned on: shown again, it finds the session.
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 1), now: at(1)))
+        XCTAssertEqual(k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: at(1))), [])
+        XCTAssertEqual(k.state, .ready)
+    }
+
+    func testNoSessionOffersToStartOneInTheApp() {
+        var k = KeyboardFlowMachine(now: t0)
+        _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: t0))
+        _ = k.handle(.snapshot(snapshot(.off), now: t0))
+        XCTAssertEqual(k.state, .noSession)
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: t0)), [.openApp(FlowURL.startSession)])
+        XCTAssertEqual(k.handle(.startSessionTapped), [.openApp(FlowURL.startSession)])
+    }
+
+    func testAKilledAppIsFoundByItsOldHeartbeat() {
+        var k = KeyboardFlowMachine(now: t0)
+        // Shown long after the app's last heartbeat: it asks the app, and the app doesn't answer.
+        let effects = k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: at(30)))
+        XCTAssertEqual(sent(effects).map(\.kind), [.ping])
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 0), now: at(30))), [])
+        XCTAssertEqual(k.state, .checking(since: at(30)))
+        XCTAssertEqual(k.handle(.tick(now: at(31))), [])
+        XCTAssertEqual(k.state, .checking(since: at(30)))
+        XCTAssertEqual(k.handle(.tick(now: at(31.6))), [])
+        XCTAssertEqual(k.state, .noSession)
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: at(32))), [.openApp(FlowURL.startSession)])
+    }
+
+    func testAQuietHeartbeatIsCheckedWithAPing() {
+        var k = readyKeyboard()
+        XCTAssertEqual(k.state, .ready)
+        XCTAssertEqual(k.handle(.tick(now: at(4))), [])
+        let effects = k.handle(.tick(now: at(6)))
+        XCTAssertEqual(sent(effects).map(\.kind), [.ping])
+        XCTAssertEqual(k.state, .checking(since: at(6)))
+        // The app answers.
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 6.2), now: at(6.3))), [])
+        XCTAssertEqual(k.state, .ready)
+    }
+
+    func testDictationRoundTripInsertsInTheSameTextBox() throws {
+        var k = readyKeyboard()
+        let start = try XCTUnwrap(sent(k.handle(.micTapped(language: .hindiEnglish, now: at(1)))).first)
+        XCTAssertEqual(start.kind, .start)
+        XCTAssertEqual(start.hostID, "doc")
+        XCTAssertEqual(start.language, .hindiEnglish)
+        let id = try XCTUnwrap(start.requestID)
+        XCTAssertEqual(k.state, .starting(requestID: id, since: at(1)))
+        XCTAssertTrue(k.state.isDictating)
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: at(1.1))), [], "extra taps are ignored")
+
+        var progress = DictationProgress(requestID: id, hostID: "doc", language: .hindiEnglish, startedAt: at(1.2))
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.listening, heartbeat: 1.2, dictation: progress), now: at(1.3))),
+            [.progress(progress, own: true)])
+        XCTAssertEqual(k.state, .listening(requestID: id))
+
+        progress.phrases = ["hello there"]
+        progress.partial = "how are"
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.listening, heartbeat: 2, dictation: progress), now: at(2))),
+            [.progress(progress, own: true)])
+
+        let stop = sent(k.handle(.doneTapped(now: at(3))))
+        XCTAssertEqual(stop.map(\.kind), [.stop])
+        XCTAssertEqual(stop.first?.requestID, id)
+        XCTAssertEqual(k.state, .finishing(requestID: id, since: at(3)))
+        XCTAssertEqual(k.handle(.doneTapped(now: at(3.1))), [])
+
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["hello there", "how are you."], text: "Hello there how are you.",
+            hostID: "doc", finishedAt: at(4))
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.ready, heartbeat: 4, result: result), now: at(4))),
+            [.deliver(result, insert: true)])
+        XCTAssertEqual(k.state, .ready)
+        // Read again (the poll): typed only once.
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 4.5, result: result), now: at(4.5))), [])
+    }
+
+    func testTheTextGoesToHistoryWhenTheKeyboardIsBackInAnotherTextBox() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(1.2))
+        _ = k.handle(.snapshot(snapshot(.listening, heartbeat: 1.2, dictation: progress), now: at(1.3)))
+
+        // The person switched apps while speaking; the keyboard is shown in another app's text box.
+        XCTAssertEqual(
+            k.handle(.appeared(hasFullAccess: true, hostID: "other-app", now: at(5))),
+            [.progress(progress, own: false)], "phrases aren't typed into the other text box")
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.listening, heartbeat: 5, dictation: progress), now: at(5))), [],
+            "an unchanged snapshot passes nothing on")
+        _ = k.handle(.doneTapped(now: at(6)))
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["hi."], text: "Hi.", hostID: "doc", finishedAt: at(7))
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.ready, heartbeat: 7, result: result), now: at(7))),
+            [.deliver(result, insert: false)])
+    }
+
+    func testANewKeyboardTakesOverADictationButNeverTypesIt() throws {
+        let id = UUID()
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: t0)
+        var k = KeyboardFlowMachine(now: at(2))
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.listening, heartbeat: 2, dictation: progress), now: at(2))),
+            [.progress(progress, own: false)])
+        XCTAssertEqual(k.handle(.appeared(hasFullAccess: true, hostID: "doc", now: at(2))), [])
+        XCTAssertEqual(k.state, .listening(requestID: id))
+
+        // Its ✓ works.
+        let stop = sent(k.handle(.doneTapped(now: at(3))))
+        XCTAssertEqual(stop.first?.requestID, id)
+        let result = DictationResult(requestID: id, outcome: .text, phrases: ["x."], text: "X.", hostID: "doc",
+                                     finishedAt: at(4))
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.ready, heartbeat: 4, result: result), now: at(4))),
+            [.deliver(result, insert: false)], "not started by this keyboard: offered, not typed")
+    }
+
+    func testCancelTakesBackLiveTypedText() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let effects = k.handle(.cancelTapped(now: at(2)))
+        XCTAssertEqual(sent(effects).map(\.kind), [.cancel])
+        XCTAssertEqual(effects.last, .discardTyped(requestID: id))
+        XCTAssertEqual(k.state, .ready)
+
+        // The snapshot still shows it until the app catches up: not taken over again.
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(1))
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.listening, heartbeat: 2, dictation: progress), now: at(2))), [])
+        XCTAssertEqual(k.state, .ready)
+        let cancelled = DictationResult(requestID: id, outcome: .cancelled, finishedAt: at(2.1))
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 2.1, result: cancelled), now: at(2.1))), [])
+    }
+
+    func testAnUnansweredStartIsCancelled() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 2), now: at(2)))
+        XCTAssertEqual(k.handle(.tick(now: at(3.5))), [])
+        let effects = k.handle(.tick(now: at(4)))
+        XCTAssertEqual(sent(effects).map(\.kind), [.cancel])
+        XCTAssertEqual(sent(effects).first?.requestID, id)
+        XCTAssertEqual(k.message, "The app didn't answer.")
+        XCTAssertEqual(k.state, .ready)
+    }
+
+    func testEmptyFailedAndNoSessionResultsShowAMessage() throws {
+        var k = readyKeyboard()
+        var id = try startDictation(&k, at: 1)
+        let empty = DictationResult(requestID: id, outcome: .empty, finishedAt: at(2))
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 2, result: empty), now: at(2))), [])
+        XCTAssertEqual(k.message, "Didn't hear anything.")
+
+        id = try startDictation(&k, at: 3)
+        XCTAssertNil(k.message)
+        let failed = DictationResult(requestID: id, outcome: .failed, error: "Model missing", finishedAt: at(3.5))
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 3.5, result: failed), now: at(3.5))), [])
+        XCTAssertEqual(k.message, "Model missing")
+        XCTAssertEqual(k.state, .ready)
+
+        id = try startDictation(&k, at: 4)
+        let noSession = DictationResult(requestID: id, outcome: .noSession, finishedAt: at(4.2))
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.off, heartbeat: 4.2, result: noSession), now: at(4.2))), [])
+        XCTAssertEqual(k.state, .noSession)
+    }
+
+    func testTheAppStoppingMidDictationIsReported() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(1))
+        _ = k.handle(.snapshot(snapshot(.listening, heartbeat: 1, dictation: progress), now: at(1)))
+        XCTAssertEqual(k.handle(.tick(now: at(5))), [])
+        XCTAssertEqual(k.state, .listening(requestID: id))
+        XCTAssertEqual(k.handle(.tick(now: at(6.5))), [])
+        XCTAssertEqual(k.state, .noSession)
+        XCTAssertEqual(k.message, "The app stopped. Start a session again.")
+    }
+
+    func testADictationTheAppForgotIsReportedLost() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(1))
+        _ = k.handle(.snapshot(snapshot(.listening, heartbeat: 1, dictation: progress), now: at(1)))
+        // The app was restarted and started a new session.
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 2), now: at(2))), [])
+        XCTAssertEqual(k.message, "That dictation was lost.")
+        XCTAssertEqual(k.state, .ready)
+    }
+
+    func testTheAppFinishingAtTheLengthLimitIsFollowed() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(1))
+        _ = k.handle(.snapshot(snapshot(.listening, heartbeat: 1, dictation: progress), now: at(1)))
+        _ = k.handle(.snapshot(snapshot(.transcribing, heartbeat: 600, dictation: progress), now: at(600)))
+        XCTAssertEqual(k.state, .finishing(requestID: id, since: at(600)))
+        XCTAssertEqual(k.handle(.doneTapped(now: at(600.5))), [], "already stopping")
+    }
+
+    func testAResultThatNeverComesGivesUpAfterTheTimeout() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(1))
+        _ = k.handle(.doneTapped(now: at(2)))
+        let waiting = snapshot(.transcribing, heartbeat: 2 + FlowTiming.resultTimeout, dictation: progress)
+        _ = k.handle(.snapshot(waiting, now: at(2 + FlowTiming.resultTimeout)))
+        XCTAssertEqual(k.handle(.tick(now: at(2 + FlowTiming.resultTimeout))), [])
+        XCTAssertEqual(k.state, .ready)
+        XCTAssertEqual(k.message, "The text didn't arrive in time. It will be in History.")
+    }
+}

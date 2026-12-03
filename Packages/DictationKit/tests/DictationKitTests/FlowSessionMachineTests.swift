@@ -1,0 +1,223 @@
+import XCTest
+@testable import DictationKit
+
+final class FlowSessionMachineTests: XCTestCase {
+    private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func at(_ seconds: TimeInterval) -> Date { t0.addingTimeInterval(seconds) }
+
+    private func readyMachine(idle: TimeInterval = 15 * 60, max: TimeInterval = 600) -> FlowSessionMachine {
+        var m = FlowSessionMachine(language: .english, idleTimeout: idle, maxDictation: max, now: t0)
+        _ = m.handle(.startSession(now: t0))
+        _ = m.handle(.sessionReady(now: t0))
+        return m
+    }
+
+    func testStartingASessionPreparesAudioAndBecomesReady() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        XCTAssertEqual(m.phase, .off)
+        XCTAssertEqual(m.handle(.startSession(now: t0)), [.prepareSession, .publish(.state)])
+        XCTAssertEqual(m.phase, .starting)
+        XCTAssertNotNil(m.snapshot.sessionID)
+        XCTAssertEqual(m.handle(.sessionReady(now: at(1))), [.publish(.state)])
+        XCTAssertEqual(m.phase, .ready)
+        XCTAssertEqual(m.snapshot.expiresAt, at(1 + 15 * 60))
+
+        // Starting again only renews it.
+        XCTAssertEqual(m.handle(.startSession(now: at(2))), [.publish(.state)])
+    }
+
+    func testKeyboardStartStopProducesOneResult() {
+        var m = readyMachine()
+        let id = UUID()
+        let start = FlowCommand.start(id, language: .english, hostID: "doc-1", at: at(5))
+        XCTAssertEqual(
+            m.handle(.command(start, from: .keyboard, now: at(5))),
+            [.beginRecording(requestID: id, language: .english), .publish(.state)])
+        XCTAssertEqual(m.phase, .listening)
+        XCTAssertEqual(m.snapshot.dictation?.hostID, "doc-1")
+        XCTAssertNil(m.snapshot.expiresAt, "a session never times out while dictating")
+
+        // A retry of the same start changes nothing.
+        XCTAssertEqual(m.handle(.command(start, from: .keyboard, now: at(5.5))), [.publish(.state)])
+
+        XCTAssertEqual(m.handle(.level(0.5, now: at(6))), [.publish(.level)])
+        XCTAssertEqual(
+            m.handle(.progress(requestID: id, phrases: ["hello"], partial: "wor", now: at(6))), [.publish(.partial)])
+        XCTAssertEqual(m.handle(.progress(requestID: id, phrases: ["hello"], partial: "wor", now: at(6.1))), [])
+        XCTAssertEqual(m.snapshot.dictation?.phrases, ["hello"])
+
+        XCTAssertEqual(
+            m.handle(.command(.stop(id, at: at(8)), from: .keyboard, now: at(8))),
+            [.finishRecording(requestID: id), .publish(.state)])
+        XCTAssertEqual(m.phase, .transcribing)
+        // Stop again while transcribing: nothing new.
+        XCTAssertEqual(m.handle(.command(.stop(id, at: at(8.2)), from: .keyboard, now: at(8.2))), [.publish(.state)])
+        XCTAssertEqual(m.handle(.level(0.9, now: at(8.3))), [], "no level after stop")
+
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["Hello world."], text: "Hello world.", hostID: "doc-1",
+            finishedAt: at(9))
+        XCTAssertEqual(
+            m.handle(.finished(result, now: at(9))), [.deliver(result, owner: .keyboard), .publish(.result)])
+        XCTAssertEqual(m.phase, .ready)
+        XCTAssertEqual(m.snapshot.lastResult, result)
+        XCTAssertEqual(m.snapshot.expiresAt, at(9 + 15 * 60), "the idle clock restarts after a dictation")
+
+        // A late stop for it says the result again.
+        XCTAssertEqual(m.handle(.command(.stop(id, at: at(10)), from: .keyboard, now: at(10))), [.publish(.result)])
+        // A late result for an unknown dictation is ignored.
+        XCTAssertEqual(m.handle(.finished(result, now: at(11))), [])
+    }
+
+    func testKeyboardStartWithoutSessionIsRejected() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        let id = UUID()
+        XCTAssertEqual(
+            m.handle(.command(.start(id, language: .english, hostID: nil, at: t0), from: .keyboard, now: t0)),
+            [.publish(.result)])
+        XCTAssertEqual(m.snapshot.lastResult?.outcome, .noSession)
+        XCTAssertEqual(m.snapshot.lastResult?.requestID, id)
+        XCTAssertEqual(m.phase, .off)
+    }
+
+    func testTheAppCanDictateWithoutASessionButTheKeyboardDoesNotSeeIt() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        let id = UUID()
+        XCTAssertEqual(
+            m.handle(.command(.start(id, language: .english, hostID: nil, at: t0), from: .app, now: t0)),
+            [.beginRecording(requestID: id, language: .english)])
+        XCTAssertTrue(m.needsAudio)
+        XCTAssertEqual(m.phase, .off)
+        XCTAssertEqual(m.handle(.level(0.3, now: at(1))), [])
+        XCTAssertEqual(m.handle(.command(.stop(id, at: at(2)), from: .app, now: at(2))).first,
+                       .finishRecording(requestID: id))
+        let result = DictationResult(requestID: id, outcome: .text, phrases: ["hi"], text: "Hi.", finishedAt: at(3))
+        XCTAssertEqual(m.handle(.finished(result, now: at(3))), [.deliver(result, owner: .app), .publish(.result)])
+        XCTAssertFalse(m.needsAudio)
+    }
+
+    func testOneDictationAtATime() {
+        var m = readyMachine()
+        let first = UUID()
+        _ = m.handle(.command(.start(first, language: .english, hostID: nil, at: t0), from: .app, now: t0))
+        let second = UUID()
+        XCTAssertEqual(
+            m.handle(.command(.start(second, language: .english, hostID: "x", at: t0), from: .keyboard, now: t0)),
+            [.publish(.result)])
+        XCTAssertEqual(m.snapshot.lastResult?.requestID, second)
+        XCTAssertEqual(m.snapshot.lastResult?.outcome, .failed)
+        XCTAssertEqual(m.snapshot.dictation?.requestID, first, "the first dictation goes on")
+    }
+
+    func testCancelDropsTheDictation() {
+        var m = readyMachine()
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: t0), from: .keyboard, now: t0))
+        XCTAssertEqual(
+            m.handle(.command(.cancel(id, at: at(1)), from: .keyboard, now: at(1))),
+            [.cancelRecording(requestID: id), .publish(.result)])
+        XCTAssertEqual(m.phase, .ready)
+        XCTAssertEqual(m.snapshot.lastResult?.outcome, .cancelled)
+
+        // The recorder's late result for it is ignored.
+        let late = DictationResult(requestID: id, outcome: .text, phrases: ["x"], text: "X.", finishedAt: at(2))
+        XCTAssertEqual(m.handle(.finished(late, now: at(2))), [])
+        XCTAssertEqual(m.snapshot.lastResult?.outcome, .cancelled)
+    }
+
+    func testStartInTheOtherLanguageSwitchesFirst() {
+        var m = readyMachine()
+        let id = UUID()
+        XCTAssertEqual(
+            m.handle(.command(.start(id, language: .hindiEnglish, hostID: nil, at: t0), from: .keyboard, now: t0)),
+            [.switchLanguage(.hindiEnglish), .beginRecording(requestID: id, language: .hindiEnglish), .publish(.state)])
+        XCTAssertEqual(m.snapshot.language, .hindiEnglish)
+
+        var other = readyMachine()
+        XCTAssertEqual(
+            other.handle(.command(.setLanguage(.hindiEnglish, at: t0), from: .keyboard, now: t0)),
+            [.switchLanguage(.hindiEnglish), .publish(.state)])
+        XCTAssertEqual(other.handle(.command(.setLanguage(.hindiEnglish, at: t0), from: .keyboard, now: t0)),
+                       [.publish(.state)])
+        // A model loaded for the old language doesn't change the label.
+        XCTAssertEqual(other.handle(.modelLoaded(label: "English", language: .english)), [])
+        XCTAssertEqual(other.handle(.modelLoaded(label: "Hindi + English", language: .hindiEnglish)), [.publish(.state)])
+        XCTAssertEqual(other.snapshot.modelLabel, "Hindi + English")
+    }
+
+    func testIdleTimeoutEndsTheSessionButNotWhileDictating() {
+        var m = readyMachine(idle: 5 * 60)
+        XCTAssertEqual(m.handle(.tick(now: at(60))), [.publish(.heartbeat)])
+        XCTAssertEqual(m.snapshot.heartbeat, at(60))
+
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: nil, at: at(100)), from: .keyboard, now: at(100)))
+        XCTAssertEqual(m.handle(.tick(now: at(100 + 5 * 60 + 1))), [.publish(.heartbeat)], "still dictating")
+        _ = m.handle(.command(.cancel(id, at: at(500)), from: .keyboard, now: at(500)))
+
+        XCTAssertEqual(m.handle(.tick(now: at(500 + 5 * 60 - 1))), [.publish(.heartbeat)])
+        XCTAssertEqual(m.handle(.tick(now: at(500 + 5 * 60))), [.tearDownSession(.idle), .publish(.state)])
+        XCTAssertEqual(m.phase, .off)
+        XCTAssertNil(m.snapshot.sessionID)
+        XCTAssertEqual(m.handle(.tick(now: at(1000))), [], "no heartbeat without a session")
+    }
+
+    func testTheLengthLimitFinishesTheDictation() {
+        var m = readyMachine(max: 600)
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: nil, at: t0), from: .keyboard, now: t0))
+        XCTAssertEqual(m.handle(.tick(now: at(599))), [.publish(.heartbeat)])
+        XCTAssertEqual(m.handle(.tick(now: at(600))), [.finishRecording(requestID: id), .publish(.state)])
+        XCTAssertEqual(m.phase, .transcribing)
+        XCTAssertEqual(m.handle(.tick(now: at(602))), [.publish(.heartbeat)], "finished once")
+    }
+
+    func testEndingTheSessionFinishesTheKeyboardDictationFirst() {
+        var m = readyMachine()
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: t0), from: .keyboard, now: t0))
+        XCTAssertEqual(
+            m.handle(.endSession(.interrupted, now: at(3))), [.finishRecording(requestID: id), .publish(.state)])
+        XCTAssertEqual(m.phase, .transcribing)
+        let result = DictationResult(requestID: id, outcome: .text, phrases: ["a"], text: "A.", finishedAt: at(4))
+        XCTAssertEqual(
+            m.handle(.finished(result, now: at(4))),
+            [.deliver(result, owner: .keyboard), .publish(.result), .tearDownSession(.interrupted), .publish(.state)])
+        XCTAssertEqual(m.phase, .off)
+        XCTAssertEqual(m.snapshot.lastResult, result, "the text stays for the keyboard")
+    }
+
+    func testAFailedMicrophoneDropsTheDictationWithAnError() {
+        var m = readyMachine()
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: t0), from: .keyboard, now: t0))
+        let effects = m.handle(.sessionFailed(message: "The microphone stopped.", now: at(2)))
+        XCTAssertEqual(effects.first, .cancelRecording(requestID: id))
+        XCTAssertTrue(effects.contains(.tearDownSession(.failed)))
+        XCTAssertEqual(m.snapshot.lastResult?.outcome, .failed)
+        XCTAssertEqual(m.snapshot.lastResult?.error, "The microphone stopped.")
+        XCTAssertEqual(m.snapshot.message, "The microphone stopped.")
+        XCTAssertEqual(m.phase, .off)
+    }
+
+    func testAKeyboardStartWhileTheSessionIsStillStartingFails() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        _ = m.handle(.startSession(now: t0))
+        let id = UUID()
+        XCTAssertEqual(
+            m.handle(.command(.start(id, language: .english, hostID: nil, at: t0), from: .keyboard, now: t0)),
+            [.publish(.result)])
+        XCTAssertEqual(m.snapshot.lastResult?.outcome, .failed)
+    }
+
+    func testPingAndAckNeedNoSession() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        XCTAssertEqual(m.handle(.command(.ping(at: at(3)), from: .keyboard, now: at(3))), [.publish(.heartbeat)])
+        XCTAssertEqual(m.snapshot.heartbeat, at(3))
+        let id = UUID()
+        XCTAssertEqual(
+            m.handle(.command(.ack(id, .savedToHistory, at: at(4)), from: .keyboard, now: at(4))),
+            [.acknowledged(requestID: id, delivery: .savedToHistory)])
+    }
+}

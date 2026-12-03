@@ -1,0 +1,231 @@
+import XCTest
+@testable import DictationKit
+
+/// A folder for one test's files, under the package's (ignored) .build folder.
+func scratchFolder(_ test: String = #function) throws -> URL {
+    let url = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent(".build/test-scratch/\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+final class FlowMailboxTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = try scratchFolder()
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func testCommandsArriveOnceInSendingOrder() throws {
+        let keyboard = FlowMailbox(paths: FlowPaths(root: root))
+        let app = FlowMailbox(paths: FlowPaths(root: root))
+        let now = Date()
+        let id = UUID()
+        let commands = [
+            FlowCommand.start(id, language: .hindiEnglish, hostID: "doc", at: now),
+            .stop(id, at: now),
+            .ack(id, .savedToHistory, at: now.addingTimeInterval(0.001)),
+        ]
+        for command in commands {
+            try keyboard.send(command)
+        }
+
+        XCTAssertEqual(app.receive(now: now), commands)
+        XCTAssertEqual(app.receive(now: now), [], "each command is read once")
+    }
+
+    func testOldCommandsAndGarbageAreDroppedUnread() throws {
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        let now = Date()
+        try mailbox.send(.ping(at: now.addingTimeInterval(-FlowTiming.commandMaxAge - 1)))
+        try Data("not json".utf8).write(to: mailbox.paths.inbox.appendingPathComponent("0000000000000-x.json"))
+        let fresh = FlowCommand.cancel(UUID(), at: now)
+        try mailbox.send(fresh)
+        XCTAssertEqual(mailbox.receive(now: now), [fresh])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: mailbox.paths.inbox.path), [])
+    }
+
+    func testTheSnapshotRoundTrips() throws {
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        XCTAssertNil(mailbox.readSnapshot())
+        let id = UUID()
+        let snapshot = FlowSnapshot(
+            sessionID: UUID(), phase: .listening, heartbeat: Date(timeIntervalSince1970: 1_800_000_000.25),
+            sessionStartedAt: Date(timeIntervalSince1970: 1_800_000_000), language: .hindiEnglish,
+            modelLabel: "Hindi + English — fast", engineName: "Offline models",
+            dictation: DictationProgress(
+                requestID: id, hostID: "doc", language: .hindiEnglish,
+                startedAt: Date(timeIntervalSince1970: 1_800_000_000), level: 0.4, phrases: ["kya haal hai"],
+                partial: "sab"),
+            lastResult: DictationResult(
+                requestID: UUID(), outcome: .text, phrases: ["Hi."], text: "Hi.",
+                finishedAt: Date(timeIntervalSince1970: 1_799_999_000), duration: 1.5, modelLabel: "English — fast"))
+        try mailbox.writeSnapshot(snapshot)
+        XCTAssertEqual(mailbox.readSnapshot(), snapshot)
+    }
+
+    func testDarwinSignalsReachObserversUntilReleased() {
+        var count = 0
+        let delivered = expectation(description: "signal")
+        var observation: DarwinNotifier.Observation? = DarwinNotifier.shared.observe([.heartbeat]) { signal in
+            XCTAssertEqual(signal, .heartbeat)
+            count += 1
+            delivered.fulfill()
+        }
+
+        DarwinNotifier.shared.post(.heartbeat)
+        wait(for: [delivered], timeout: 2)
+        XCTAssertNotNil(observation)
+
+        observation = nil
+        DarwinNotifier.shared.post(.heartbeat)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(count, 1, "a released observation hears nothing more")
+    }
+}
+
+final class HistoryStoreTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = try scratchFolder()
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func testKeepsDictationsNewestFirstAndSkipsBlankText() {
+        let store = HistoryStore(url: FlowPaths(root: root).history)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNil(store.add("  \n", source: HistoryStore.sourceKeyboard, at: now))
+        store.add("First note.", source: HistoryStore.sourceKeyboard, at: now)
+        store.add("Line one\nline two\twith a tab", source: HistoryStore.sourcePad, at: now.addingTimeInterval(1))
+        let items = store.load(now: now.addingTimeInterval(2))
+        XCTAssertEqual(items.map(\.text), ["Line one\nline two\twith a tab", "First note."])
+        XCTAssertEqual(items.map(\.source), [HistoryStore.sourcePad, HistoryStore.sourceKeyboard])
+        XCTAssertEqual(store.search("FIRST", now: now).map(\.text), ["First note."])
+
+        store.delete(items[0], now: now)
+        XCTAssertEqual(store.load(now: now).map(\.text), ["First note."])
+        store.clear()
+        XCTAssertEqual(store.load(now: now), [])
+    }
+
+    func testKeepsThirtyDaysAndAtMostFiveHundred() {
+        let store = HistoryStore(url: FlowPaths(root: root).history)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        store.add("old", source: HistoryStore.sourceKeyboard, at: start)
+        let later = start.addingTimeInterval(31 * 24 * 3600)
+        for i in 0..<505 {
+            store.add("note \(i)", source: HistoryStore.sourceKeyboard, at: later.addingTimeInterval(Double(i)))
+        }
+
+        let items = store.load(now: later.addingTimeInterval(600))
+        XCTAssertEqual(items.count, 500)
+        XCTAssertEqual(items.first?.text, "note 504")
+        XCTAssertFalse(items.contains { $0.text == "old" })
+    }
+}
+
+final class SettingsStoreTests: XCTestCase {
+    private var defaults: UserDefaults!
+    private let suite = "DictationKitTests.settings"
+
+    override func setUp() {
+        UserDefaults().removePersistentDomain(forName: suite)
+        defaults = UserDefaults(suiteName: suite)
+    }
+
+    override func tearDown() {
+        UserDefaults().removePersistentDomain(forName: suite)
+    }
+
+    func testDefaultsAreTheMacs() {
+        let s = SettingsStore(defaults: defaults).load()
+        XCTAssertEqual(s.language, .english)
+        XCTAssertEqual(s.currentTier, .fast)
+        XCTAssertEqual(s.vocabulary, ["GitHub Copilot", "vibe coding", "iterate", "pull request", "commit"])
+        XCTAssertTrue(s.typeAsISpeak && s.smartFormatting && s.keepHistory)
+        XCTAssertEqual(s.maxDictation, 600)
+        XCTAssertEqual(s.sessionIdleSeconds, 15 * 60)
+        XCTAssertFalse(s.onboardingDone)
+    }
+
+    func testSettingsRoundTripAndSavesDoNotOverwriteOtherChanges() {
+        let app = SettingsStore(defaults: defaults)
+        var s = app.load()
+        s.language = .hindiEnglish
+        s.setTier(.accurate, for: .hindiEnglish)
+        s.setTier(.live, for: .english)
+        s.vocabulary = ["Kubernetes", "Shivam"]
+        s.replacements = [TextPair("jarvis", "Jarvis")]
+        s.snippets = [TextPair("my sign off", "Thanks, Shivam")]
+        s.profession = "Software engineer"
+        s.keepHistory = false
+        s.sessionIdleMinutes = 60
+        s.maxDictationSeconds = 120
+        app.save(s)
+        XCTAssertEqual(app.load(), s)
+
+        // The keyboard switches the language while the app still holds the settings it loaded.
+        let keyboard = SettingsStore(defaults: defaults)
+        keyboard.update { $0.language = .english }
+        var changed = s
+        changed.smartFormatting = false
+        app.save(changed, changedFrom: s)
+        let merged = app.load()
+        XCTAssertEqual(merged.language, .english, "the app's save didn't undo the keyboard's change")
+        XCTAssertFalse(merged.smartFormatting)
+        XCTAssertEqual(merged.tier(for: .english), .live)
+        XCTAssertEqual(merged.tier(for: .hindiEnglish), .accurate)
+
+        app.reset()
+        XCTAssertEqual(app.load(), FlowSettings())
+    }
+
+    func testHindiEnglishHasNoLiveTierAndOddValuesFallBack() {
+        var s = FlowSettings()
+        s.setTier(.live, for: .hindiEnglish)
+        XCTAssertEqual(s.tier(for: .hindiEnglish), .fast)
+        s.hindiEnglishTier = .live
+        XCTAssertEqual(s.tier(for: .hindiEnglish), .fast)
+        s.sessionIdleMinutes = 7
+        XCTAssertEqual(s.sessionIdleSeconds, 15 * 60)
+        s.maxDictationSeconds = 5000
+        XCTAssertEqual(s.maxDictation, 600)
+
+        defaults.set("live", forKey: "hindiEnglishTier")
+        XCTAssertEqual(SettingsStore(defaults: defaults).load().hindiEnglishTier, .fast)
+    }
+
+    func testTheKeyboardReportsFullAccess() {
+        let store = SettingsStore(defaults: defaults)
+        XCTAssertFalse(store.keyboardHasFullAccess)
+        XCTAssertNil(store.keyboardLastSeen)
+        store.noteKeyboardShown(hasFullAccess: true, now: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertTrue(store.keyboardHasFullAccess)
+        XCTAssertEqual(store.keyboardLastSeen, Date(timeIntervalSince1970: 1_800_000_000))
+        store.noteKeyboardShown(hasFullAccess: false)
+        XCTAssertFalse(store.keyboardHasFullAccess)
+    }
+}
+
+final class FlowURLTests: XCTestCase {
+    func testRoutes() {
+        XCTAssertEqual(FlowURL.route(FlowURL.startSession), .startSession)
+        XCTAssertEqual(FlowURL.route(URL(string: "speechtotextlocal://session/end")!), .endSession)
+        XCTAssertEqual(FlowURL.route(FlowURL.setup), .setup)
+        XCTAssertEqual(FlowURL.route(FlowURL.history), .history)
+        XCTAssertEqual(FlowURL.route(URL(string: "SpeechToTextLocal://dictate/clipboard")!), .dictateToClipboard)
+        XCTAssertNil(FlowURL.route(URL(string: "speechtotextlocal://nowhere")!))
+        XCTAssertNil(FlowURL.route(URL(string: "https://session/start")!))
+    }
+}

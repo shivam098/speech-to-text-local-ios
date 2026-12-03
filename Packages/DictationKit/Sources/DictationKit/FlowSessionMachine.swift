@@ -1,0 +1,365 @@
+import Foundation
+
+/// Why a flow session ended.
+public enum FlowEndReason: String, Codable, Sendable {
+    /// "End session" in the app, or the intent.
+    case user
+    /// No dictation for the idle timeout.
+    case idle
+    /// A phone call, Siri or another app took the microphone, and it couldn't be had back.
+    case interrupted
+    /// The microphone or the model failed.
+    case failed
+}
+
+/// Who started a dictation: the keyboard (through the inbox), or the app itself (the dictation pad, "Dictate to
+/// clipboard").
+public enum DictationOwner: String, Codable, Sendable {
+    case keyboard
+    case app
+}
+
+public enum FlowEvent: Equatable, Sendable {
+    /// Turn the session on (the app's button, the keyboard's "Start session" link, the intent).
+    case startSession(now: Date)
+    /// The microphone is on: the session can take dictations.
+    case sessionReady(now: Date)
+    case sessionFailed(message: String, now: Date)
+    case endSession(FlowEndReason, now: Date)
+    case command(FlowCommand, from: DictationOwner, now: Date)
+    case level(Float, now: Date)
+    case progress(requestID: UUID, phrases: [String], partial: String, now: Date)
+    /// The recorder is done with a dictation (text, nothing, or a failure).
+    case finished(DictationResult, now: Date)
+    case modelLoaded(label: String, language: SpeechLanguage)
+    case status(String?)
+    /// Every `FlowTiming.heartbeatInterval` (and when the settings change): heartbeat, idle timeout, max length.
+    case tick(now: Date)
+}
+
+/// What the app must do after an event.
+public enum FlowEffect: Equatable, Sendable {
+    /// Turn the audio session and the microphone on, load the model (then send `sessionReady` or `sessionFailed`).
+    case prepareSession
+    /// Turn the microphone off (unless the app is still dictating on its own: `needsAudio`).
+    case tearDownSession(FlowEndReason)
+    case beginRecording(requestID: UUID, language: SpeechLanguage)
+    /// Stop recording and transcribe (then send `finished`).
+    case finishRecording(requestID: UUID)
+    case cancelRecording(requestID: UUID)
+    /// Load the language's model before the next dictation needs it.
+    case switchLanguage(SpeechLanguage)
+    /// A dictation ended: keep it in History (if on), tell the app's own screens.
+    case deliver(DictationResult, owner: DictationOwner)
+    case acknowledged(requestID: UUID, delivery: FlowCommand.Delivery)
+    /// Write the snapshot, then post this signal.
+    case publish(FlowSignal)
+}
+
+/// The flow session as the app runs it, without any I/O: events in, effects out, the snapshot for the keyboard as
+/// state. One dictation at a time. The session transcribes only between the keyboard's start and stop (or the app's
+/// own); the microphone stays on in between so the app keeps running in the background, and turns off after
+/// `idleTimeout` without a dictation.
+public struct FlowSessionMachine: Sendable {
+    public struct Session: Equatable, Sendable {
+        public let id: UUID
+        public let startedAt: Date
+        public var ready: Bool
+    }
+
+    public struct Active: Equatable, Sendable {
+        public var progress: DictationProgress
+        public let owner: DictationOwner
+        public var stopping: Bool
+    }
+
+    public private(set) var session: Session?
+    public private(set) var active: Active?
+    public private(set) var language: SpeechLanguage
+    public private(set) var modelLabel: String
+    public var engineName: String
+    public private(set) var lastResult: DictationResult?
+    public private(set) var lastActivity: Date
+    public private(set) var heartbeat: Date
+    public private(set) var message: String?
+    /// The session ends once the dictation being finished is delivered.
+    public private(set) var endAfterDictation: FlowEndReason?
+    public var idleTimeout: TimeInterval
+    public var maxDictation: TimeInterval
+
+    public init(
+        language: SpeechLanguage,
+        modelLabel: String = "",
+        engineName: String = "",
+        idleTimeout: TimeInterval = 15 * 60,
+        maxDictation: TimeInterval = 600,
+        now: Date
+    ) {
+        self.language = language
+        self.modelLabel = modelLabel
+        self.engineName = engineName
+        self.idleTimeout = idleTimeout
+        self.maxDictation = maxDictation
+        lastActivity = now
+        heartbeat = now
+    }
+
+    /// As the keyboard sees it: without a session it's off, even while the app dictates on its own.
+    public var phase: FlowPhase {
+        guard let session else { return .off }
+        guard session.ready else { return .starting }
+        guard let active else { return .ready }
+        return active.stopping ? .transcribing : .listening
+    }
+
+    /// The microphone has to be on: a session, or a dictation in the app.
+    public var needsAudio: Bool { session != nil || active != nil }
+
+    /// When an idle session ends.
+    public var expiresAt: Date? {
+        guard session != nil, active == nil else { return nil }
+        return lastActivity.addingTimeInterval(idleTimeout)
+    }
+
+    public var snapshot: FlowSnapshot {
+        FlowSnapshot(
+            sessionID: session?.id,
+            phase: phase,
+            heartbeat: heartbeat,
+            sessionStartedAt: session?.startedAt,
+            expiresAt: expiresAt,
+            language: language,
+            modelLabel: modelLabel,
+            engineName: engineName,
+            dictation: active?.progress,
+            lastResult: lastResult,
+            message: message)
+    }
+
+    public mutating func handle(_ event: FlowEvent) -> [FlowEffect] {
+        switch event {
+        case .startSession(let now):
+            heartbeat = now
+            lastActivity = now
+            if session != nil {
+                return [.publish(.state)]
+            }
+
+            session = Session(id: UUID(), startedAt: now, ready: false)
+            message = nil
+            return [.prepareSession, .publish(.state)]
+
+        case .sessionReady(let now):
+            guard session != nil else { return [] }
+            session?.ready = true
+            heartbeat = now
+            lastActivity = now
+            message = nil
+            return [.publish(.state)]
+
+        case .sessionFailed(let text, let now):
+            guard session != nil else { return [] }
+            heartbeat = now
+            message = text
+            return end(.failed, now: now)
+
+        case .endSession(let reason, let now):
+            guard session != nil else { return [] }
+            heartbeat = now
+            if let active, active.owner == .keyboard, reason != .failed {
+                // Whatever was said is still transcribed and kept; then the session ends.
+                endAfterDictation = reason
+                if active.stopping {
+                    return [.publish(.state)]
+                }
+
+                self.active?.stopping = true
+                return [.finishRecording(requestID: active.progress.requestID), .publish(.state)]
+            }
+
+            return end(reason, now: now)
+
+        case .command(let command, let owner, let now):
+            return handle(command, from: owner, now: now)
+
+        case .level(let level, let now):
+            guard active != nil, active?.stopping == false else { return [] }
+            active?.progress.level = level
+            heartbeat = now
+            return session == nil ? [] : [.publish(.level)]
+
+        case .progress(let requestID, let phrases, let partial, let now):
+            guard active?.progress.requestID == requestID else { return [] }
+            if active?.progress.phrases == phrases && active?.progress.partial == partial {
+                return []
+            }
+
+            active?.progress.phrases = phrases
+            active?.progress.partial = partial
+            heartbeat = now
+            return session == nil ? [] : [.publish(.partial)]
+
+        case .finished(let result, let now):
+            guard let active, active.progress.requestID == result.requestID else { return [] }
+            self.active = nil
+            lastResult = result
+            lastActivity = now
+            heartbeat = now
+            var effects: [FlowEffect] = [.deliver(result, owner: active.owner), .publish(.result)]
+            if let reason = endAfterDictation {
+                effects += end(reason, now: now)
+            }
+
+            return effects
+
+        case .modelLoaded(let label, let loadedLanguage):
+            guard loadedLanguage == language else { return [] }
+            modelLabel = label
+            return session == nil ? [] : [.publish(.state)]
+
+        case .status(let text):
+            guard message != text else { return [] }
+            message = text
+            return session == nil ? [] : [.publish(.state)]
+
+        case .tick(let now):
+            heartbeat = now
+            var effects: [FlowEffect] = []
+            if let active, !active.stopping, now.timeIntervalSince(active.progress.startedAt) >= maxDictation {
+                // The longest dictation: finished and typed, so the mic can't stay on by mistake.
+                self.active?.stopping = true
+                effects += [.finishRecording(requestID: active.progress.requestID), .publish(.state)]
+            }
+
+            if let expiresAt, now >= expiresAt {
+                return effects + end(.idle, now: now)
+            }
+
+            if session != nil && effects.isEmpty {
+                effects.append(.publish(.heartbeat))
+            }
+
+            return effects
+        }
+    }
+
+    private mutating func handle(_ command: FlowCommand, from owner: DictationOwner, now: Date) -> [FlowEffect] {
+        heartbeat = now
+        switch command.kind {
+        case .ping:
+            return [.publish(.heartbeat)]
+
+        case .setLanguage:
+            guard let wanted = command.language, wanted != language else { return [.publish(.state)] }
+            language = wanted
+            return [.switchLanguage(wanted), .publish(.state)]
+
+        case .start:
+            guard let requestID = command.requestID else { return [] }
+            if active?.progress.requestID == requestID {
+                // Sent again (the keyboard's retry): it's already recording.
+                return [.publish(.state)]
+            }
+
+            if owner == .keyboard && (session == nil || session?.ready == false) {
+                let error = session == nil ? nil : "The session is still starting."
+                return reject(requestID, outcome: session == nil ? .noSession : .failed, error: error, now: now)
+            }
+
+            if active != nil {
+                let error = active?.stopping == true
+                    ? "Still writing the last dictation." : "Already dictating in the app."
+                return reject(requestID, outcome: .failed, error: error, now: now)
+            }
+
+            var effects: [FlowEffect] = []
+            if let wanted = command.language, wanted != language {
+                language = wanted
+                effects.append(.switchLanguage(wanted))
+            }
+
+            active = Active(
+                progress: DictationProgress(
+                    requestID: requestID, hostID: command.hostID, language: language, startedAt: now),
+                owner: owner,
+                stopping: false)
+            lastActivity = now
+            effects.append(.beginRecording(requestID: requestID, language: language))
+            if session != nil {
+                effects.append(.publish(.state))
+            }
+
+            return effects
+
+        case .stop:
+            guard let requestID = command.requestID else { return [] }
+            if let active, active.progress.requestID == requestID {
+                if active.stopping {
+                    return [.publish(.state)]
+                }
+
+                self.active?.stopping = true
+                lastActivity = now
+                return [.finishRecording(requestID: requestID), .publish(.state)]
+            }
+
+            // Already finished: the result is in the snapshot; say so again.
+            return lastResult?.requestID == requestID ? [.publish(.result)] : [.publish(.state)]
+
+        case .cancel:
+            guard let requestID = command.requestID, let active, active.progress.requestID == requestID else {
+                return [.publish(.state)]
+            }
+
+            self.active = nil
+            lastActivity = now
+            let result = DictationResult(
+                requestID: requestID, outcome: .cancelled, hostID: active.progress.hostID, finishedAt: now,
+                duration: now.timeIntervalSince(active.progress.startedAt))
+            lastResult = result
+            var effects: [FlowEffect] = [.cancelRecording(requestID: requestID), .publish(.result)]
+            if let reason = endAfterDictation {
+                effects += end(reason, now: now)
+            }
+
+            return effects
+
+        case .ack:
+            guard let requestID = command.requestID, let delivery = command.delivery else { return [] }
+            return [.acknowledged(requestID: requestID, delivery: delivery)]
+        }
+    }
+
+    private mutating func reject(
+        _ requestID: UUID,
+        outcome: DictationResult.Outcome,
+        error: String?,
+        now: Date
+    ) -> [FlowEffect] {
+        lastResult = DictationResult(requestID: requestID, outcome: outcome, error: error, finishedAt: now)
+        return [.publish(.result)]
+    }
+
+    private mutating func end(_ reason: FlowEndReason, now: Date) -> [FlowEffect] {
+        var effects: [FlowEffect] = []
+        if let active, active.owner == .keyboard {
+            // Only when the microphone failed: what was recorded can't be finished.
+            self.active = nil
+            let result = DictationResult(
+                requestID: active.progress.requestID, outcome: .failed, hostID: active.progress.hostID,
+                error: message ?? "The session ended.", finishedAt: now,
+                duration: now.timeIntervalSince(active.progress.startedAt))
+            lastResult = result
+            effects += [.cancelRecording(requestID: active.progress.requestID), .deliver(result, owner: .keyboard)]
+        }
+
+        session = nil
+        endAfterDictation = nil
+        lastActivity = now
+        if reason != .failed {
+            message = nil
+        }
+
+        return effects + [.tearDownSession(reason), .publish(.state)]
+    }
+}
