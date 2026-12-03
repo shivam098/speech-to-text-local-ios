@@ -696,6 +696,39 @@ final class FlowControllerTests: XCTestCase {
         flow.endSession()
     }
 
+    @MainActor
+    func testEndDoesNotReportTheSessionOnAfterAnOverlappingRestartFailed() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.1, 1, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let broken = root.appendingPathComponent("broken.wav")
+        try Data("not audio".utf8).write(to: broken)
+        let engine = WatchingEngine()
+        engine.transcribeDelay = 2_000_000_000
+        let flow = makeFlow(engine: engine)
+        let started = await flow.startSessionAndWait()
+        XCTAssertEqual(started, .ready)
+        let id = UUID()
+        try flow.mailbox.send(.start(id, language: .english, hostID: "notes"))
+        flow.drainInbox()
+        XCTAssertEqual(flow.state.dictation?.requestID, id)
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+
+        // Hold End at its poll until the microphone has actually stopped and the overlapping Start has failed.
+        // No scheduling race between the intent's polling interval and the test.
+        var restart: SessionStartOutcome?
+        let ended = await flow.endSessionAndWait {
+            try? await self.wait("microphone off") { !flow.micActive }
+            UserDefaults.standard.set(broken.path, forKey: "DebugAudioFile")
+            restart = await flow.startSessionAndWait(timeout: 5)
+        }
+        guard case .failed = restart else { return XCTFail("the restart did not fail: \(String(describing: restart))") }
+        XCTAssertEqual(ended, .restartRequested)
+        XCTAssertFalse(flow.micActive)
+        try await wait("the final result") { flow.state.result(for: id) != nil }
+        XCTAssertEqual(flow.state.result(for: id)?.outcome, .text)
+    }
+
     /// Started again while the last dictation is written, with a microphone that won't come back: "Start dictation
     /// session" says so at once, and the dictation is still written, kept and delivered before the session ends.
     @MainActor

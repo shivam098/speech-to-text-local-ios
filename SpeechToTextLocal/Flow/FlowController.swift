@@ -36,6 +36,8 @@ enum SessionEndOutcome: Equatable {
     case micInUseByApp
     /// Started again (by the keyboard, the app or the Action button) while it was ending: the session is on.
     case startedAgain
+    /// There was a newer Start request, but no verified running session.
+    case restartRequested
     /// Ended, but the microphone hadn't gone off when last checked (it's checked, never assumed).
     case micStillOn
 }
@@ -202,18 +204,22 @@ final class FlowController: ObservableObject {
 
     /// "End dictation session" (the intent): ends it, waits for a dictation being spoken to have its last words in
     /// and the microphone to go off, and says how things are left, as checked: a Start meanwhile is reported as one.
-    func endSessionAndWait() async -> SessionEndOutcome {
+    func endSessionAndWait(
+        poll: () async -> Void = { try? await Task.sleep(nanoseconds: 50_000_000) }
+    ) async -> SessionEndOutcome {
         guard hasSession else { return .noSession }
         let attempt = machine.attempts
         endSession()
         let deadline = Date().addingTimeInterval(2)
         while machine.attempts == attempt, Date() < deadline,
               !collectingFinalAudio.isEmpty || (audio.isRunning && !machine.needsAudio) {
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            await poll()
         }
 
         syncAudioState()
         if machine.attempts != attempt {
+            guard let session = machine.session, session.ready, session.preparing == nil, session.pausedReason == nil,
+                  !isEnding, micActive else { return .restartRequested }
             return .startedAgain
         }
 

@@ -125,8 +125,9 @@ stand-in (`Tests/StubSpeechEngine.swift`).
   the microphone is on, or fails with the reason, such as no microphone permission), "Dictate to clipboard" (refused,
   with the reason, while another dictation is on) and "End dictation session" (says how it left things, as checked:
   ended with the microphone off, the microphone off with the last dictation still being written, the microphone kept
-  on by a dictation in the app, or a Start meanwhile that kept the session on; it says the microphone is off only
-  once it has seen it stop). For the Action button: Settings › Action Button › Shortcut › Speech To Text Local ›
+  on by a dictation in the app, or a verified restart. If a newer Start was requested but the session isn't confirmed
+  running, it reports only the request; it says the microphone is off only once it has seen it stop). For the Action
+  button: Settings › Action Button › Shortcut › Speech To Text Local ›
   Start dictation session.
 
 ## Set up on the iPhone

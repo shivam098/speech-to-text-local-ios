@@ -53,6 +53,8 @@ struct EndDictationSessionIntent: AppIntent {
             return .result(dialog: "Session ended. The microphone stays on for the dictation in the app until you stop it.")
         case .startedAgain:
             return .result(dialog: "The session was started again while it was ending, so it's still on.")
+        case .restartRequested:
+            return .result(dialog: "Another start was requested while the session was ending. Check Speech To Text Local for its status.")
         case .micStillOn:
             return .result(dialog: "Session ended, but the microphone is still on. Open Speech To Text Local to check.")
         }
