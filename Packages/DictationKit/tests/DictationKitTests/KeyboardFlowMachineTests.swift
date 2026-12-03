@@ -256,9 +256,38 @@ final class KeyboardFlowMachineTests: XCTestCase {
         let id = try startDictation(&k, at: 1)
         let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(1))
         _ = k.handle(.doneTapped(now: at(2)))
-        let waiting = snapshot(.transcribing, heartbeat: 2 + FlowTiming.resultTimeout, dictation: progress)
+        // The app is alive but never took the stop: it's still recording.
+        let waiting = snapshot(.listening, heartbeat: 2 + FlowTiming.resultTimeout, dictation: progress)
         _ = k.handle(.snapshot(waiting, now: at(2 + FlowTiming.resultTimeout)))
         XCTAssertEqual(k.handle(.tick(now: at(2 + FlowTiming.resultTimeout))), [])
+        XCTAssertEqual(k.state, .ready)
+        XCTAssertEqual(k.message, "The text didn't arrive in time. It will be in History.")
+    }
+
+    func testASlowTranscriptionIsAwaitedWhileTheAppIsStillOnIt() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .hindiEnglish, startedAt: at(1))
+        _ = k.handle(.doneTapped(now: at(2)))
+        // Hindi + English accurate on the CPU: minutes, with the heartbeat fresh throughout.
+        let late = 2 + FlowTiming.resultTimeout + 60
+        _ = k.handle(.snapshot(snapshot(.transcribing, heartbeat: late, dictation: progress), now: at(late)))
+        XCTAssertEqual(k.handle(.tick(now: at(late))), [])
+        XCTAssertEqual(k.state, .finishing(requestID: id, since: at(2)))
+
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["kal milte hain."], text: "Kal milte hain.", hostID: "doc",
+            finishedAt: at(late + 1))
+        let effects = k.handle(.snapshot(snapshot(.ready, heartbeat: late + 1, result: result), now: at(late + 1)))
+        XCTAssertEqual(effects, [.deliver(result, insert: true)])
+
+        // It isn't awaited forever.
+        let id2 = try startDictation(&k, at: late + 2)
+        let progress2 = DictationProgress(requestID: id2, hostID: "doc", language: .hindiEnglish, startedAt: at(late + 2))
+        _ = k.handle(.doneTapped(now: at(late + 3)))
+        let end = late + 3 + FlowTiming.transcribingTimeout
+        _ = k.handle(.snapshot(snapshot(.transcribing, heartbeat: end, dictation: progress2), now: at(end)))
+        XCTAssertEqual(k.handle(.tick(now: at(end))), [])
         XCTAssertEqual(k.state, .ready)
         XCTAssertEqual(k.message, "The text didn't arrive in time. It will be in History.")
     }

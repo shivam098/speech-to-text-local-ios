@@ -56,7 +56,8 @@ public enum KeyboardFlowEffect: Equatable, Sendable {
 
 /// The keyboard's side of the flow session, without any I/O. It never records: the app does, while a session runs.
 /// Start must be acknowledged (the snapshot shows the dictation) within `FlowTiming.startAckTimeout`; the text is
-/// awaited while the app's heartbeat stays fresh, at most `FlowTiming.resultTimeout`. A dictation the app is recording
+/// awaited while the app's heartbeat stays fresh, at most `FlowTiming.resultTimeout` (`transcribingTimeout` while the
+/// app says it's still transcribing it). A dictation the app is recording
 /// for another keyboard (the keyboard was closed and opened again, maybe in another app) is taken over: its ✓ and ✕
 /// work here, but its text is only typed in the text box it was started in.
 public struct KeyboardFlowMachine: Sendable {
@@ -275,7 +276,7 @@ public struct KeyboardFlowMachine: Sendable {
 
             return refresh(now: now)
         case .finishing(let id, let since):
-            if now.timeIntervalSince(since) >= FlowTiming.resultTimeout {
+            if now.timeIntervalSince(since) >= finishingTimeout(id, now: now) {
                 message = "The text didn't arrive in time. It will be in History."
                 delivered.insert(id)
                 state = snapshot?.hasLiveSession(at: now) == true ? .ready : .noSession
@@ -286,6 +287,14 @@ public struct KeyboardFlowMachine: Sendable {
         default:
             return refresh(now: now)
         }
+    }
+
+    /// `FlowTiming.resultTimeout`, or `transcribingTimeout` while the app says it's still transcribing this dictation
+    /// (a slow model, on the CPU in the background).
+    private func finishingTimeout(_ id: UUID, now: Date) -> TimeInterval {
+        guard let snap = snapshot, snap.hasLiveSession(at: now), snap.phase == .transcribing,
+              snap.dictation?.requestID == id else { return FlowTiming.resultTimeout }
+        return FlowTiming.transcribingTimeout
     }
 
     private mutating func emit(_ progress: DictationProgress) -> [KeyboardFlowEffect] {

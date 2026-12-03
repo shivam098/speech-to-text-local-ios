@@ -255,6 +255,9 @@ public enum FlowTiming {
     public static let pingTimeout: TimeInterval = 1.5
     /// The longest the keyboard waits for a transcript (while the app's heartbeat stays fresh).
     public static let resultTimeout: TimeInterval = 120
+    /// The longest it waits while the app says it's still transcribing that dictation: Hindi + English accurate reads
+    /// a long dictation on the CPU in the background, which can take several minutes.
+    public static let transcribingTimeout: TimeInterval = 30 * 60
     /// Commands older than this are dropped unread: the keyboard has given up on them.
     public static let commandMaxAge: TimeInterval = 10
     /// The keyboard rereads the snapshot this often while it's shown, in case a notification was missed.
