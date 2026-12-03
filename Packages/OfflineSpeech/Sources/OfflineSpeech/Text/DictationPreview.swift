@@ -13,6 +13,7 @@ final class DictationPreview {
     private let windowSamples: Int
     private let minCommitSamples: Int
     private let phrasePauseSamples: Int?
+    private let maxCommitSamples: Int?
     private var committed: [String] = []
 
     /// - Parameters:
@@ -21,6 +22,9 @@ final class DictationPreview {
     ///     C#: a detector that failed hasn't found silence.
     ///   - phrasePauseMs: A pause at least this long ends a phrase, which is then kept; nil keeps text only past the
     ///     window.
+    ///   - maxCommitSamples: The most audio `commit` reads at once (the model's piece: Whisper reads 15 s at most); a
+    ///     phrase that's longer, as when audio queued up while the model was busy, is cut at pauses into pieces that
+    ///     size, as the final reading cuts a recording. Nil for no limit.
     ///   - commit: Transcribes audio that is kept (final quality); `transcribe` when nil.
     init(
         transcribe: @escaping ([Float]) throws -> String,
@@ -29,6 +33,7 @@ final class DictationPreview {
         windowMs: Int = 12000,
         minCommitMs: Int = 3000,
         phrasePauseMs: Int? = nil,
+        maxCommitSamples: Int? = nil,
         commit: (([Float]) throws -> String)? = nil
     ) {
         self.transcribe = transcribe
@@ -38,28 +43,26 @@ final class DictationPreview {
         windowSamples = sampleRate * windowMs / 1000
         minCommitSamples = min(sampleRate * minCommitMs / 1000, sampleRate * windowMs / 1000)
         phrasePauseSamples = phrasePauseMs.map { sampleRate * $0 / 1000 }
+        self.maxCommitSamples = maxCommitSamples.map { max($0, sampleRate / 10) }
     }
 
     /// Samples from the start of the recording that are already transcribed and kept.
     private(set) var committedSamples = 0
 
-    /// The kept text, one entry per finished phrase (or window), in order; never changes once added.
+    /// The kept text, one entry per finished phrase (or window, or piece of a phrase longer than `maxCommitSamples`),
+    /// in order; never changes once added.
     var phrases: [String] { committed }
 
     /// The latest transcription of the audio after `committedSamples` (the phrase being spoken).
     private(set) var tentative = ""
 
     /// Transcribes `pending` (the audio recorded after `committedSamples`). Throws what the detector or a transcriber
-    /// throws; phrases kept before that stay kept, as in C#.
+    /// throws; phrases kept before that stay kept, as in C#, and a phrase is kept whole or not at all.
     func update(_ pending: [Float]) throws -> String {
         var pending = pending
         var speech = try detectSpeech(pending)
         while let pause = phrasePauseSamples, let end = Self.findPhraseEnd(speech, pending.count, sampleRate, pause) {
-            let text = try commit(Array(pending[..<end]))
-            if !text.isEmpty {
-                committed.append(text)
-            }
-
+            committed += try keep(Array(pending[..<end]), speech)
             committedSamples += end
             pending = Array(pending[end...])
             speech = try detectSpeech(pending)
@@ -68,10 +71,7 @@ final class DictationPreview {
         while pending.count > windowSamples {
             let cut = Self.findCommitPoint(speech, pending.count, sampleRate, windowSamples, minCommitSamples)
             if speech.contains(where: { DotNet.toInt32($0.start * Double(sampleRate)) < cut }) {
-                let text = try commit(Array(pending[..<cut]))
-                if !text.isEmpty {
-                    committed.append(text)
-                }
+                committed += try keep(Array(pending[..<cut]), speech)
             }
 
             committedSamples += cut
@@ -137,6 +137,18 @@ final class DictationPreview {
 
         let best = candidates.filter { $0 >= minSamples && $0 <= windowSamples }.max() ?? 0
         return best > 0 ? best : windowSamples
+    }
+
+    /// The text of audio to keep (`speech`: the speech found in it, or in audio it starts), read by `commit`: whole, or
+    /// in pieces of at most `maxCommitSamples` cut at pauses. Every piece is read before any text is returned.
+    private func keep(_ audio: [Float], _ speech: [SpeechRegion]) throws -> [String] {
+        guard let limit = maxCommitSamples, audio.count > limit else {
+            return [try commit(audio)].filter { !$0.isEmpty }
+        }
+
+        let maxMs = limit * 1000 / sampleRate
+        let pieces = SpeechSegments.chunk(audio, speech, sampleRate: sampleRate, maxMs: maxMs, padMs: 200)
+        return try pieces.map(commit).filter { !$0.isEmpty }
     }
 
     private func detectSpeech(_ audio: [Float]) throws -> [SpeechRegion] {

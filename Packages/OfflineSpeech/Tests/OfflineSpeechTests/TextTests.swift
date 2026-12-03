@@ -185,6 +185,64 @@ final class TextPipelineTests: XCTestCase {
     }
 }
 
+/// `DictationPreview`, the text while you speak with a model that isn't streaming, with made-up audio and models: 1 kHz
+/// samples whose values are their positions in the recording.
+final class DictationPreviewTests: XCTestCase {
+    /// Audio that queued up while the model was busy can hold a phrase longer than the model reads at once (Whisper:
+    /// 15 s): it's kept in pieces the model takes, cut as the final reading cuts it.
+    func testALongPhraseIsKeptInPiecesTheModelTakes() throws {
+        var commits: [Range<Int>] = []
+        let preview = DictationPreview(
+            transcribe: { _ in "tentative" }, detect: Self.speech(until: 24_300), sampleRate: 1000,
+            phrasePauseMs: 700, maxCommitSamples: 14_000,
+            commit: { piece in
+                let start = Int(piece.first ?? -1)
+                commits.append(start..<(start + piece.count))
+                return "piece \(commits.count)"
+            })
+
+        // 24.3 s of speech, then 1.7 s of silence: a phrase that ends 0.3 s after the speech.
+        XCTAssertEqual(try preview.update(Self.audio(26_000)), "piece 1 piece 2")
+        XCTAssertEqual(commits, [0..<14_000, 14_000..<24_500])
+        XCTAssertEqual(preview.phrases, ["piece 1", "piece 2"])
+        XCTAssertEqual(preview.committedSamples, 24_600)
+        XCTAssertEqual(preview.tentative, "")
+    }
+
+    /// A phrase is kept whole or not at all: when a piece fails, none of its audio counts as read, so the final
+    /// reading reads all of it again.
+    func testAPhraseIsKeptWholeOrNotAtAll() throws {
+        var calls = 0
+        let preview = DictationPreview(
+            transcribe: { _ in "tentative" }, detect: Self.speech(until: 24_300), sampleRate: 1000,
+            phrasePauseMs: 700, maxCommitSamples: 14_000,
+            commit: { _ in
+                calls += 1
+                if calls == 2 {
+                    throw DictationError.cancelled
+                }
+
+                return "piece \(calls)"
+            })
+
+        XCTAssertThrowsError(try preview.update(Self.audio(26_000)))
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(preview.committedSamples, 0)
+        XCTAssertEqual(preview.phrases, [])
+    }
+
+    private static func audio(_ count: Int) -> [Float] { (0..<count).map(Float.init) }
+
+    /// A detector that finds speech from the start of the recording to sample `end`, in audio from `audio(_:)`.
+    private static func speech(until end: Int) -> ([Float]) throws -> [SpeechRegion] {
+        { audio in
+            guard let first = audio.first else { return [] }
+            let length = min(end - Int(first), audio.count)
+            return length > 0 ? [SpeechRegion(start: 0, end: Double(length) / 1000)] : []
+        }
+    }
+}
+
 /// The vector files (Tests/OfflineSpeechTests/Vectors, from thumbfree-mac tests/vectors): one row per line, # comments,
 /// backslash escapes.
 enum Vectors {

@@ -238,6 +238,135 @@ final class StreamTests: XCTestCase {
         XCTAssertNil(loaded)
     }
 
+    /// `unload()` also stops the loads waiting for the one in progress: none of them puts a model back afterwards.
+    func testUnloadStopsTheLoadsWaitingTheirTurn() async throws {
+        try TestFiles.require(SpeechModelCatalog.englishAccurate)
+        try TestFiles.require(SpeechModelCatalog.englishFast)
+        let engine = DictationEngine(modelsDirectory: TestFiles.models)
+
+        // The speech queue is busy until `hold` is signalled: the first load waits for it, the second for the first.
+        let hold = DispatchSemaphore(value: 0)
+        engine.speech.queue.async { hold.wait() }
+        let first = Task { try await engine.load(SpeechModelCatalog.englishAccurate, allowGPU: true) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let second = Task { try await engine.load(SpeechModelCatalog.englishFast, allowGPU: true) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await engine.unload()
+        hold.signal()
+
+        for load in [first, second] {
+            let result = await load.result
+            XCTAssertThrowsError(try result.get()) { error in
+                XCTAssertTrue((error as? DictationError)?.matches(.cancelled) == true, "\(error)")
+            }
+        }
+
+        let loaded = await engine.loadedModel
+        XCTAssertNil(loaded)
+        try await engine.load(SpeechModelCatalog.englishFast, allowGPU: true)
+        let reloaded = await engine.loadedModel
+        XCTAssertEqual(reloaded, SpeechModelCatalog.englishFast, "a load after unload() works")
+    }
+
+    /// Cancelling the task waiting in `finish()` before the model gets to it cancels the dictation as `cancel()` does:
+    /// a later `finish()` throws too, and the stream lets go of its model.
+    func testCancellingFinishBeforeItRunsCancelsTheDictation() async throws {
+        let engine = try await loadedEngine(SpeechModelCatalog.englishFast)
+        let clip = try TestFiles.clip("english")
+        let stream = try await engine.makeStream(options: TranscriptionOptions())
+        stream.accept(clip.samples, sampleRate: clip.sampleRate)
+        weak let model = await engine.current
+        XCTAssertNotNil(model)
+
+        let hold = DispatchSemaphore(value: 0)
+        engine.speech.queue.async { hold.wait() }
+        let finishing = Task { try await stream.finish() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        finishing.cancel()
+        hold.signal()
+        await assertThrows(.cancelled) { try await finishing.value }
+        await assertThrows(.cancelled) { try await stream.finish() }
+
+        await engine.unload()
+        await stream.settle()
+        XCTAssertNil(model, "the cancelled stream still holds its model")
+    }
+
+    /// A model loaded for the GPU is let go before it's loaded again for the CPU (as the app goes to the background),
+    /// so the two copies aren't in memory together.
+    func testTheGPUCopyIsLetGoBeforeTheCPUCopyLoads() async throws {
+        let model = SpeechModelCatalog.hindiEnglishFast
+        try TestFiles.require(model)
+        _ = try TestFiles.requireVAD()
+        let spec = try XCTUnwrap(model.spec)
+        let engine = DictationEngine(modelsDirectory: TestFiles.models)
+
+        // The Simulator has no Metal for Whisper, so this copy runs on the CPU and only says it's the GPU's.
+        var gpu: LoadedModel? = LoadedModel(
+            spec: spec, directory: TestFiles.models,
+            recognizer: try WhisperRecognizer(
+                modelPath: spec.path(in: TestFiles.models).path,
+                options: RecognizerOptions(threads: 2, audioContextSize: Decoding.finalAudioContext), useGPU: false),
+            detector: nil, threads: 2, usesGPU: true)
+        weak let gpuCopy = gpu
+        await engine.install(try XCTUnwrap(gpu))
+        gpu = nil
+        let usedGPU = await engine.loadedModelUsesGPU
+        XCTAssertTrue(usedGPU)
+
+        // The CPU copy waits for the speech queue until `hold` is signalled.
+        let hold = DispatchSemaphore(value: 0)
+        engine.speech.queue.async { hold.wait() }
+        let making = Task { try await engine.makeStream(options: TranscriptionOptions(allowGPU: false)) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await engine.loadedModel != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertNil(gpuCopy, "the GPU copy is still in memory while the CPU copy loads")
+        hold.signal()
+        let stream = try await making.value
+        stream.cancel()
+        let loaded = await engine.loadedModel
+        let usesGPU = await engine.loadedModelUsesGPU
+        XCTAssertEqual(loaded, model)
+        XCTAssertFalse(usesGPU)
+    }
+
+    /// Audio the converter can't take fails the dictation, rather than going missing from a text that looks complete.
+    func testAudioThatCantBeConvertedFailsTheDictation() async throws {
+        let engine = try await loadedEngine(SpeechModelCatalog.englishFast)
+        let clip = try TestFiles.clip("english")
+        let stream = try await engine.makeStream(options: TranscriptionOptions())
+        stream.accept(clip.samples, sampleRate: clip.sampleRate)
+        await stream.settle()
+
+        // AVAudioConverter takes rates up to a few MHz.
+        stream.accept([Float](repeating: 0, count: 1000), sampleRate: 1e9)
+        await stream.settle()
+        stream.accept(clip.samples, sampleRate: clip.sampleRate)
+        await assertThrows(.engineFailure("")) { try await stream.finish() }
+        await assertThrows(.engineFailure("")) { try await stream.finish() }
+    }
+
+    /// `.infinity`, or any number too big for a count of samples, is no time limit.
+    func testAnUnboundedTimeLimit() async throws {
+        let engine = try await loadedEngine(SpeechModelCatalog.englishFast)
+        let clip = try TestFiles.clip("english")
+        for limit in [Double.infinity, .greatestFiniteMagnitude] {
+            let options = TranscriptionOptions(maxSeconds: limit)
+            let stream = try await engine.makeStream(options: options)
+            stream.accept(clip.samples, sampleRate: clip.sampleRate)
+            XCTAssertFalse(stream.reachedTimeLimit)
+            XCTAssertEqual(stream.recordedSeconds, clip.seconds, accuracy: 0.001)
+            let text = try await stream.finish()
+            XCTAssertLessThanOrEqual(WordErrorRate.of(text, clip.text), 0.1, text)
+            let whole = try await engine.transcribe(
+                samples: clip.samples, sampleRate: clip.sampleRate, options: options)
+            XCTAssertFalse(whole.isEmpty)
+        }
+    }
+
     // MARK: Helpers
 
     private func loadedEngine(_ model: SpeechModel) async throws -> DictationEngine {
@@ -267,5 +396,12 @@ final class StreamTests: XCTestCase {
                 "finished phrases changed at \(snapshot.seconds) s", file: file, line: line)
             previous = snapshot.finishedPhrases
         }
+    }
+}
+
+extension DictationEngine {
+    /// Makes `model` the loaded model (tests).
+    func install(_ model: LoadedModel) {
+        current = model
     }
 }

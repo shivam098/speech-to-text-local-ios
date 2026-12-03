@@ -136,6 +136,21 @@ final class CatalogTests: XCTestCase {
         XCTAssertEqual(versions["onnxruntime"], "1.28.2")
     }
 
+    /// ggml is set up once per process, without leaving GGML_METAL_DEVICES behind, and has Metal only where Whisper
+    /// runs on it: in the Simulator, ggml has no Metal device, so Metal isn't touched at all.
+    func testGgmlIsSetUpOnceAndWithMetalOnlyWhereItsUsed() async {
+        await DictationEngine.warmUp()
+        await DictationEngine.warmUp(allowGPU: false)
+        XCTAssertTrue(DictationEngine.isWarmedUp)
+        XCTAssertEqual(Ggml.runs, 1)
+        XCTAssertNil(getenv("GGML_METAL_DEVICES"))
+        XCTAssertEqual(DictationEngine.isGPUAvailable, !Ggml.gpuDevices.isEmpty)
+        if !TestFiles.metalRunsWhisper {
+            XCTAssertEqual(Ggml.gpuDevices, [])
+            XCTAssertFalse(DictationEngine.isGPUAvailable)
+        }
+    }
+
     private func temporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
