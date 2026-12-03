@@ -103,6 +103,19 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: "YES"
         PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app.tests
+  # The end-to-end check on a simulator: session, keyboard, text typed into another app (see README).
+  SpeechToTextLocalUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: SpeechToTextLocal
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: "YES"
+        PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app.uitests
+        TEST_TARGET_NAME: SpeechToTextLocal
 schemes:
   SpeechToTextLocal:
     build:
@@ -114,3 +127,12 @@ schemes:
       config: Debug
       targets:
         - SpeechToTextLocalTests
+  SpeechToTextLocalE2E:
+    build:
+      targets:
+        SpeechToTextLocal: all
+        SpeechToTextLocalUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - SpeechToTextLocalUITests
