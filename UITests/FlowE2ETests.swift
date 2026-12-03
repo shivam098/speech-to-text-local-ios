@@ -219,6 +219,48 @@ final class FlowE2ETests: XCTestCase {
         XCTAssertEqual(typed(field), all)
     }
 
+    /// A text box at its length limit (a DEBUG screen in the app, holding "Keep " and the newest dictation in History)
+    /// refuses that dictation from the keyboard's History. Undo takes nothing back: the text box already ended with the
+    /// same words, which undo deleted before round 4.
+    func test7bAFullTextBoxKeepsItsText() throws {
+        if historyIsEmpty() {
+            // Run on its own: a dictation for History first.
+            launchApp(audio: env["E2E_AUDIO_EN"])
+            startSession()
+            _ = newContactField()
+            switchToOurKeyboard(in: contacts)
+            contacts.buttons["kb.mic"].tap()
+            XCTAssertTrue(contacts.descendants(matching: .any)["kb.timer"].waitForExistence(timeout: 10))
+            waitForSpeechToEnd(seconds: 6)
+            contacts.buttons["kb.done"].tap()
+            XCTAssertTrue(contacts.buttons["kb.mic"].waitForExistence(timeout: 60))
+        }
+
+        launchApp(arguments: ["-E2EFullTextBox", "YES"])
+        let box = app.textFields["e2e.fullTextBox"]
+        XCTAssertTrue(box.waitForExistence(timeout: 10), "no full text box")
+        let full = typed(box)
+        XCTAssertTrue(full.hasPrefix("Keep ") && full.count > 5, full)
+        box.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+        switchToOurKeyboard(in: app)
+        app.buttons["kb.history"].tap()
+        let item = app.buttons.matching(identifier: "kb.historyItem").firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 5), "the keyboard's History is empty")
+        item.tap()
+        sleep(2)
+        XCTAssertEqual(typed(box), full, "the full text box took more text")
+        let undo = app.buttons["kb.undo"]
+        XCTAssertTrue(undo.waitForExistence(timeout: 5))
+        screenshot("16b-full-text-box")
+        if undo.isEnabled {
+            undo.tap()
+            sleep(1)
+        }
+
+        XCTAssertEqual(typed(box), full, "undo deleted text the keyboard never typed")
+        XCTAssertFalse(undo.isEnabled, "undo was offered for text the text box refused")
+    }
+
     /// The in-app dictation pad, which records without a session.
     func test8DictationPad() throws {
         launchApp(audio: env["E2E_AUDIO_EN"])
@@ -441,9 +483,9 @@ final class FlowE2ETests: XCTestCase {
 
     // MARK: The app
 
-    private func launchApp(reset: Bool = false, audio: String? = nil) {
+    private func launchApp(reset: Bool = false, audio: String? = nil, arguments extra: [String] = []) {
         app.terminate()
-        var arguments: [String] = []
+        var arguments = extra
         if reset {
             arguments += ["-ResetState", "YES"]
         }
@@ -469,6 +511,12 @@ final class FlowE2ETests: XCTestCase {
         }
 
         XCTAssertTrue(tab.isSelected, "the \(name) tab didn't open")
+    }
+
+    private func historyIsEmpty() -> Bool {
+        launchApp()
+        openTab("History")
+        return !app.descendants(matching: .any)["history.item"].firstMatch.waitForExistence(timeout: 5)
     }
 
     private func startSession() {

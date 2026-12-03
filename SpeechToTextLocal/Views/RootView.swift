@@ -7,6 +7,9 @@ struct RootView: View {
     @EnvironmentObject private var flow: FlowController
     @State private var tab: Tab = .flow
     @State private var showSetup = false
+    #if DEBUG
+    @State private var showFullTextBox = FullTextBoxView.isRequested
+    #endif
 
     enum Tab: Hashable {
         case flow, pad, history, settings
@@ -38,6 +41,11 @@ struct RootView: View {
             ClipboardDictationView()
                 .environmentObject(flow)
         }
+        #if DEBUG
+        .sheet(isPresented: $showFullTextBox) {
+            FullTextBoxView()
+        }
+        #endif
         .onChange(of: flow.pendingRoute) { _, route in
             switch route {
             case .setup:

@@ -292,7 +292,7 @@ final class KeyboardModel: ObservableObject {
             textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
         var typed: TypedText?
         type(typing.finish(result.phrases), noting: &typed)
-        lastInsert = typed
+        lastInsert = typed?.isInvalidated == false ? typed : nil
         settled(result.requestID, .inserted)
         sync()
         syncUndo()
@@ -341,7 +341,7 @@ final class KeyboardModel: ObservableObject {
         let before = proxy.documentContextBeforeInput ?? ""
         var typed: TypedText?
         type((before.isEmpty || before.last?.isWhitespace == true ? "" : " ") + item.text, noting: &typed)
-        lastInsert = typed
+        lastInsert = typed?.isInvalidated == false ? typed : nil
         showingHistory = false
         syncUndo()
         haptic(.light)

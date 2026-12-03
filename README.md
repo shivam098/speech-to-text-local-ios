@@ -27,6 +27,7 @@ every voice keyboard, the work is split:
   (when iOS doesn't show its own), EN / HI+EN, undo the last dictation, and History (the newest 20; tap one to type
   it). Text is typed only into the text box the dictation was started in. Undo and ✕ delete typed words only where
   they were typed: in that text box, with the text around the cursor exactly as the keyboard's last insert left it.
+  If a full field refuses an insert, or its context doesn't show that it accepted all the words, nothing is undone.
   Anything else that moves the cursor or changes the text (a tap in the text, a key, iOS reporting a change, putting
   the keyboard away) ends undo for good, and ✕ then leaves the words already typed ("The cursor moved or the text
   changed…").

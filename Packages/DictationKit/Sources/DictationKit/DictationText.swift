@@ -60,8 +60,9 @@ public enum DictationText {
 /// reported it right after the keyboard's last insert. Taking it back (undo, and ✕ after live typing) needs the text box
 /// to report exactly that again, with all of the typed text right before the cursor. It's never taken back once
 /// anything but the keyboard's own typing may have moved the cursor or changed the text (`invalidate`): iOS said the
-/// text or selection changed, the keyboard was put away, or the text box wasn't as the last insert left it. So only
-/// this text is ever deleted, and when that can't be shown, nothing is.
+/// text or selection changed, the keyboard was put away, or the text box wasn't as the last insert left it. Nor is it
+/// unless each insert can be seen to have happened (`append`): a text box that refused it (one at its length limit)
+/// may already end with the same words. So only this text is ever deleted, and when that can't be shown, nothing is.
 public struct TypedText: Equatable, Sendable {
     public let hostID: String
     /// Everything typed, in order.
@@ -88,11 +89,30 @@ public struct TypedText: Equatable, Sendable {
         }
     }
 
-    /// The keyboard typed `text`; the text box now reports `before` and `after` around the cursor.
+    /// The keyboard typed `text`; the text box now reports `before` and `after` around the cursor. Unless that read
+    /// shows the insert happened, none of the typing is taken back: the text before the cursor must have changed and
+    /// read as the text before it plus `text` (the end of that, if the text box reports only the last part), all of
+    /// `text` included, and the text after the cursor as it was (or its start). A text box that refused the text reads
+    /// as before, and may already end with the same words; one that changed or cut it doesn't end with it; in text that
+    /// repeats, a read can look the same either way.
     public mutating func append(_ text: String, before: String?, after: String?) {
+        let oldBefore = expectedBefore
+        let oldAfter = expectedAfter
         typed += text
         expectedBefore = before ?? ""
         expectedAfter = after ?? ""
+        let full = oldBefore + text
+        guard !text.isEmpty, expectedBefore.hasSuffix(text), full.hasSuffix(expectedBefore),
+              oldAfter.hasPrefix(expectedAfter) else {
+            isInvalidated = true
+            return
+        }
+
+        // A shortened read that also fits somewhere before the end of the expected insertion doesn't prove that
+        // the field took all of it (or any of it). Never delete pre-existing words in that case.
+        if expectedBefore != full && full.dropLast().contains(expectedBefore) {
+            isInvalidated = true
+        }
     }
 
     /// Something other than the keyboard's own typing may have moved the cursor or changed the text.

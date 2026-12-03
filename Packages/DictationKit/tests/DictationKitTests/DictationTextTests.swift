@@ -127,6 +127,42 @@ final class DictationTextTests: XCTestCase {
         XCTAssertNil(moved.deleteCount(hostID: "doc", before: "Note: Hello there.", after: nil), "the cursor moved")
     }
 
+    /// A text box that refused an insert (one at its length limit) may already end with the same words: nothing is
+    /// taken back unless the read right after the insert shows it happened.
+    func testUndoTakesNothingBackThatWasntTyped() {
+        // "Keep Word." at the text box's limit: " Word." from History is refused, and the text reads as before.
+        var refused = TypedText(hostID: "doc", before: "Keep Word.", after: "")
+        refused.append(" Word.", before: "Keep Word.", after: "")
+        XCTAssertTrue(refused.isInvalidated)
+        XCTAssertNil(refused.deleteCount(hostID: "doc", before: "Keep Word.", after: ""), "would leave \"Keep\"")
+
+        // The first read was missing, and the text box refused the words it already ends with.
+        XCTAssertNil(
+            typed(" Word.", before: nil, nowBefore: "Keep Word.").deleteCount(hostID: "doc", before: "Keep Word.", after: nil))
+        // The text before the cursor changed otherwise meanwhile, or the text after it did (it went somewhere else).
+        XCTAssertNil(
+            typed(" Word.", before: "Keep", nowBefore: "Kept Word.").deleteCount(hostID: "doc", before: "Kept Word.", after: nil))
+        XCTAssertNil(
+            typed(" Word.", before: "Keep", after: " end", nowAfter: " other")
+                .deleteCount(hostID: "doc", before: "Keep Word.", after: " other"))
+        // A text box that reports nothing around the cursor shows nothing.
+        var blind = TypedText(hostID: "doc", before: nil, after: nil)
+        blind.append("Word.", before: nil, after: nil)
+        XCTAssertNil(blind.deleteCount(hostID: "doc", before: nil, after: nil))
+        // Repeated text, of which the text box reports only the last characters, reads the same either way.
+        XCTAssertNil(
+            typed(" go", before: "go go go", nowBefore: "go go go").deleteCount(hostID: "doc", before: "go go go", after: nil))
+        // A shorter context window could show the attempted words even after a refused or partial insertion.
+        XCTAssertTrue(typed(" Word.", before: "Keep Word.", nowBefore: " Word.").isInvalidated)
+        XCTAssertTrue(typed("go go ", before: "Keep go ", nowBefore: "go go ").isInvalidated)
+        // Part of live typing refused: none of it is taken back.
+        var live = TypedText(hostID: "doc", before: "Note:", after: nil)
+        live.append(" Hello", before: "Note: Hello", after: nil)
+        live.check(hostID: "doc", before: "Note: Hello", after: nil)
+        live.append(" there.", before: "Note: Hello", after: nil)
+        XCTAssertTrue(live.isInvalidated)
+    }
+
     /// In repeated text the same words are before the cursor in more than one place. Once the cursor moved, nothing is
     /// taken back, even back where it reads the same; nor is live typing that went on somewhere else.
     func testRepeatedTextIsNeverTakenBackFromAnotherPlace() {
