@@ -1,0 +1,83 @@
+Speech models used by OfflineSpeech. They are not part of the package: scripts/fetch-models.sh downloads them
+(pinned by SHA-256, see scripts/models.tsv) and scripts/bundle-models.sh copies them into the app, unmodified.
+
+- Kroko ASR English streaming Zipformer, by Banafo (https://huggingface.co/Banafo/Kroko-ASR), community model:
+  "English, live". Creative Commons Attribution-ShareAlike 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
+  Used unmodified, from the models-kroko-en-live-1 release of https://github.com/shivam098/thumbfree-mac, which has
+  a NOTICE.txt.
+- Edge-Punct-Casing (https://huggingface.co/frankyoujian/Edge-Punct-Casing): punctuation and casing for
+  "English, live". Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Used unmodified.
+- NVIDIA Parakeet TDT CTC 110M (https://huggingface.co/nvidia/parakeet-tdt_ctc-110m), TDT head, int8 ONNX export made
+  for sherpa-onnx: "English". Mirrored in the models-parakeet-110m-1 release of
+  https://github.com/shivam098/thumbfree-mac.
+- NVIDIA Parakeet TDT 0.6B v2 (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), int8 ONNX export made for
+  sherpa-onnx (https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8): "English, accurate".
+  Both Parakeet models are by NVIDIA, licensed under Creative Commons Attribution 4.0
+  (https://creativecommons.org/licenses/by/4.0/).
+- Oriserve/Whisper-Hindi2Hinglish-Swift (https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Swift), fine-tuned
+  from openai/whisper-base: "Hindi + English".
+- Oriserve/Whisper-Hindi2Hinglish-Apex (https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Apex), fine-tuned from
+  openai/whisper-large-v3-turbo: "Hindi + English, accurate".
+  Both models are by Oriserve (https://oriserve.com), licensed under the Apache License, Version 2.0
+  (https://www.apache.org/licenses/LICENSE-2.0); a copy of the license is attached to the models-hinglish-swift-1 and
+  models-hinglish-apex-1 releases of https://github.com/shivam098/windows-voice-assistant, which they are downloaded
+  from. The converted files also contain OpenAI Whisper's mel filter bank and tokenizer vocabulary, under OpenAI's
+  MIT License below.
+  Changes made: the original Hugging Face weights were converted to the ggml format and quantized to 8-bit (q8_0) so
+  whisper.cpp can run them; the models themselves were not retrained. The steps are in tools/ModelConvert/README.md of
+  https://github.com/shivam098/windows-voice-assistant. The models are distributed "AS IS", without warranties or
+  conditions of any kind.
+- Silero VAD v6.2.0 (https://github.com/snakers4/silero-vad), in the ggml format from
+  https://huggingface.co/ggml-org/whisper-vad: finding pauses in speech. MIT License below.
+
+================================================================================
+OpenAI Whisper (mel filter bank and tokenizer vocabulary in the Hindi + English models)
+================================================================================
+
+MIT License
+
+Copyright (c) 2022 OpenAI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+Silero VAD
+================================================================================
+
+MIT License
+
+Copyright (c) 2020-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
