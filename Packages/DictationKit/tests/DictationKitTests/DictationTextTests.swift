@@ -186,6 +186,21 @@ final class DictationTextTests: XCTestCase {
         XCTAssertTrue(elsewhere.isInvalidated, "another text box that reads the same")
     }
 
+    func testDeliveryNeedsEveryInsertButNotAnUnmovedCaret() {
+        let refused = typed(" Word.", before: "Keep Word.", nowBefore: "Keep Word.")
+        XCTAssertFalse(refused.insertionConfirmed)
+        XCTAssertFalse(typed("Word.", before: nil, nowBefore: "Word.").insertionConfirmed)
+        var live = typed("Hello", before: "")
+        live.invalidate()
+        live.check(hostID: "doc", before: "Somewhere else:", after: "")
+        live.append(" World.", before: "Somewhere else: World.", after: "")
+        XCTAssertTrue(live.insertionConfirmed, "both edits reached the field, though undo is no longer safe")
+        XCTAssertNil(live.deleteCount(hostID: "doc", before: "Somewhere else: World.", after: ""))
+        live.check(hostID: "doc", before: "Somewhere else: World.", after: "")
+        live.append(" More.", before: "Somewhere else: World.", after: "")
+        XCTAssertFalse(live.insertionConfirmed, "one accepted chunk isn't the whole transcript")
+    }
+
     func testDeleteRepeatsFasterTheLongerItIsHeld() {
         XCTAssertGreaterThan(KeyRepeat.initialDelay, KeyRepeat.interval(afterRepeats: 1))
         XCTAssertGreaterThan(KeyRepeat.interval(afterRepeats: 1), KeyRepeat.interval(afterRepeats: 15))

@@ -571,6 +571,39 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(mailbox.readSnapshot()?.results, [])
     }
 
+    @MainActor
+    func testStartAfterOffPingUsesTheLanguageSavedWhileTheAppWasAlreadyOpen() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let flow = makeFlow()
+        let now = Date()
+        let stale = FlowSnapshot(phase: .ready, heartbeat: now.addingTimeInterval(-12), language: .english)
+        XCTAssertNil(store.keyboardLanguage(with: stale, togglingFrom: .english, now: now).command)
+        try flow.mailbox.send(.ping())
+        flow.drainInbox()
+        XCTAssertEqual(flow.state.phase, .off)
+        XCTAssertEqual(store.keyboardLanguage(with: flow.state).language, .hindiEnglish)
+
+        let start = await flow.startSessionAndWait()
+        XCTAssertEqual(start, .ready)
+        XCTAssertEqual(flow.settings.language, .hindiEnglish)
+        XCTAssertEqual(flow.state.language, .hindiEnglish)
+        XCTAssertEqual(flow.mailbox.readSnapshot()?.language, .hindiEnglish)
+        let newest = try XCTUnwrap(store.keyboardLanguage(with: flow.state).command)
+        let superseded = FlowCommand.setLanguage(.english)
+        try flow.mailbox.send(superseded)
+        flow.drainInbox()
+        XCTAssertTrue(flow.state.receipts.contains(.init(.setLanguage, superseded.id)))
+        XCTAssertEqual(flow.state.language, .hindiEnglish, "reading an older command must not undo the saved choice")
+        try flow.mailbox.send(newest)
+        flow.drainInbox()
+        let acknowledged = store.keyboardLanguage(with: flow.state)
+        XCTAssertNil(acknowledged.command)
+        XCTAssertEqual(acknowledged.language, .hindiEnglish)
+        flow.endSession()
+    }
+
     /// The microphone stopping mid-dictation (a route change it couldn't be restarted after): what was said is still
     /// written, the session takes no dictation while paused, and it's back once the microphone is.
     @MainActor

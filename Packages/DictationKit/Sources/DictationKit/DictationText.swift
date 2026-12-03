@@ -73,12 +73,17 @@ public struct TypedText: Equatable, Sendable {
     public private(set) var expectedAfter: String
     /// The cursor may have moved or the text changed since: it can't be shown to be where it was typed any more.
     public private(set) var isInvalidated = false
+    /// Delivery is historical: moving the caret disarms undo, but doesn't undo a confirmed insertion.
+    public var insertionConfirmed: Bool { allStepsConfirmed && !typed.isEmpty }
+    private var allStepsConfirmed = true
+    private var hadBeforeContext: Bool
 
     /// Typing begins in `hostID`, which reports `before` and `after` around the cursor.
     public init(hostID: String, before: String?, after: String?) {
         self.hostID = hostID
         expectedBefore = before ?? ""
         expectedAfter = after ?? ""
+        hadBeforeContext = before != nil
         isInvalidated = before == nil
     }
 
@@ -88,6 +93,10 @@ public struct TypedText: Equatable, Sendable {
         if current != hostID || before != expectedBefore || (after ?? "") != expectedAfter {
             isInvalidated = true
         }
+        if current != hostID { allStepsConfirmed = false }
+        hadBeforeContext = before != nil
+        expectedBefore = before ?? ""
+        expectedAfter = after ?? ""
     }
 
     /// The keyboard typed `text`; the text box now reports `before` and `after` around the cursor. Unless that read
@@ -103,15 +112,14 @@ public struct TypedText: Equatable, Sendable {
         expectedBefore = before ?? ""
         expectedAfter = after ?? ""
         let full = oldBefore + text
-        guard !text.isEmpty, expectedBefore.hasSuffix(text), full.hasSuffix(expectedBefore),
-              oldAfter.hasPrefix(expectedAfter) else {
-            isInvalidated = true
-            return
-        }
-
         // A shortened read that also fits somewhere before the end of the expected insertion doesn't prove that
         // the field took all of it (or any of it). Never delete pre-existing words in that case.
-        if expectedBefore != full && full.dropLast().contains(expectedBefore) {
+        let confirmed = hadBeforeContext && !text.isEmpty && expectedBefore.hasSuffix(text)
+            && full.hasSuffix(expectedBefore) && oldAfter.hasPrefix(expectedAfter)
+            && (expectedBefore == full || !full.dropLast().contains(expectedBefore))
+        hadBeforeContext = before != nil
+        if !confirmed {
+            allStepsConfirmed = false
             isInvalidated = true
         }
     }

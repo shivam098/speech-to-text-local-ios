@@ -543,24 +543,20 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(language.language, .hindiEnglish)
     }
 
-    func testALanguageChangeTheAppNeverReadsIsGivenUp() throws {
+    func testAnExpiredLanguageCommandIsReissuedWithoutLosingTheChoice() throws {
         var language = KeyboardLanguage(.english)
-        _ = try XCTUnwrap(language.toggle(with: snapshot(.ready, heartbeat: 0), now: at(0)))
+        let first = try XCTUnwrap(language.toggle(with: snapshot(.ready, heartbeat: 0), now: at(0)))
         language.sync(with: snapshot(.ready, heartbeat: FlowTiming.commandMaxAge), now: at(FlowTiming.commandMaxAge))
         XCTAssertEqual(language.language, .hindiEnglish)
 
-        // The app ignores it by now: the keyboard shows what the session uses.
+        // The app ignores the expired command: reissue only when a live session can receive it.
         let late = FlowTiming.commandMaxAge + 0.5
-        language.sync(with: snapshot(.ready, heartbeat: late), now: at(late))
-        XCTAssertEqual(language.language, .english)
-        XCTAssertNil(language.pending)
-
-        // No session: the setting is enough, nothing is sent and the setting is read as the keyboard appears.
-        XCTAssertNil(language.toggle(with: snapshot(.off, heartbeat: 20), now: at(20)))
+        XCTAssertNil(language.sync(with: snapshot(.off, heartbeat: late), now: at(late)))
+        let retry = try XCTUnwrap(language.sync(with: snapshot(.ready, heartbeat: 20), now: at(20)))
+        XCTAssertNotEqual(retry.id, first.id)
+        XCTAssertEqual(retry.sentAt, at(20))
+        XCTAssertEqual(retry.language, .hindiEnglish)
         XCTAssertEqual(language.language, .hindiEnglish)
-        XCTAssertNil(language.pending)
-        language.load(.english)
-        XCTAssertEqual(language.language, .english)
     }
 
     func testLanguageSwitchedDuringASilentHeartbeatIsSentWhenTheSessionAnswers() throws {

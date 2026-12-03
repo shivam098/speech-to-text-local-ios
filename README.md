@@ -40,6 +40,12 @@ every voice keyboard, the work is split:
   offers it again, even after iOS restarts the keyboard. Relaunching the app preserves outstanding offers for the
   rest of their original two minutes without restarting the microphone. Tapping "Insert" checks the offer again
   (still there, not too old) before typing it.
+- **Field refused the words?** Automatic delivery and the Insert button check the field again after each edit:
+  the keyboard proxy can initially echo words that the field rejects. If any edit cannot be confirmed, the transcript
+  stays on offer for the rest of its original window, even with History off.
+  Check the field first (it may have accepted part of the text), then tap Insert where you want the full transcript.
+  Reopening the keyboard or polling the app does not automatically type it again. Moving the cursor after confirmed
+  typing disarms Undo, but does not re-offer a delivered transcript.
 - **Dictating in the app?** While the dictation pad or "Dictate to clipboard" is listening, the keyboard shows
   "Dictating in the app…" and can't stop, cancel or type that dictation.
 
@@ -55,8 +61,9 @@ Everything goes through the App Group `group.com.speechtotextlocal.app`:
   receipt, its result, or transcribing it after ✓) or the dictation is over; an older snapshot, or one it can't
   read, proves nothing. The app acts on a stop or cancel only for the keyboard's own dictation. A language switch on
   the keyboard is saved immediately. If the heartbeat is stale or unreadable, the key keeps that choice and sends
-  it when a live session answers. Once sent, the choice stays until its receipt arrives or the command expires
-  after 10 s; then the key follows the session's language again.
+  it when a live session answers. The saved choice and any in-flight command survive keyboard process replacement.
+  An off-session ping can't undo it; Start reloads the current settings. A command that expires after 10 s is
+  reissued to a live session. Once the app receipts it, the key follows the session's language again.
 - App → keyboard: `Flow/snapshot.json`, written atomically (session, phase, request ID and owner, level, time,
   phrases, preview, the keyboard's results by request ID, heartbeat), and Darwin notifications (state, level, partial,
   result, heartbeat). The keyboard also rereads it every 0.5 s while it's shown.

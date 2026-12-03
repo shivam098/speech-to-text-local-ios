@@ -4,21 +4,21 @@ import Foundation
 /// change made on the keyboard hasn't been read by the app yet: then it's the keyboard's, so an older snapshot doesn't
 /// switch it back, however slow the app is to answer.
 ///
-/// A change counts as read once a snapshot has its receipt (`FlowReceipt(.setLanguage, command.id)`), or once it's
-/// older than `FlowTiming.commandMaxAge` (the app ignores it from then on).
-public struct KeyboardLanguage: Equatable, Sendable {
+/// The App Group remembers an outstanding choice and its command until a live session receipts it. If the command
+/// expires it can be reissued; the user's choice doesn't expire with it.
+public struct KeyboardLanguage: Codable, Equatable, Sendable {
     public private(set) var language: SpeechLanguage
     /// The last change sent to the app and not yet read.
     public private(set) var pending: FlowCommand?
     /// There was no fresh snapshot at the tap. No command has been sent (or started aging) yet.
     private var waitingForHeartbeat = false
+    var hasPendingChoice: Bool { waitingForHeartbeat || pending != nil }
 
     public init(_ language: SpeechLanguage) {
         self.language = language
     }
 
-    /// The user switched language. Returns the command telling the app, when a session is live (else the setting is
-    /// enough: a session starts with it).
+    /// The user switched language. Tell the live session now, or defer until it answers.
     public mutating func toggle(with snapshot: FlowSnapshot?, now: Date) -> FlowCommand? {
         language = language.toggled
         pending = nil
@@ -33,28 +33,25 @@ public struct KeyboardLanguage: Equatable, Sendable {
         }
     }
 
-    /// Sends a deferred choice once, when a live session answers. A fresh off-session snapshot needs only the setting.
-    /// Follows the session's language once the last command sent has been read (or expired).
+    /// An off-session ping proves nothing about the next Start. Only a live session can confirm the choice.
     @discardableResult
     public mutating func sync(with snapshot: FlowSnapshot?, now: Date) -> FlowCommand? {
+        guard let snapshot, snapshot.hasLiveSession(at: now) else { return nil }
+        if let pending, snapshot.receipts.contains(FlowReceipt(.setLanguage, pending.id)) {
+            self.pending = nil
+        } else if let pending {
+            guard now.timeIntervalSince(pending.sentAt) > FlowTiming.commandMaxAge else { return nil }
+            waitingForHeartbeat = true
+        }
+
         if waitingForHeartbeat {
-            guard let snapshot, snapshot.isAlive(at: now) else { return nil }
             waitingForHeartbeat = false
-            guard snapshot.hasLiveSession(at: now) else { return nil }
             let command = FlowCommand.setLanguage(language, at: now)
             pending = command
             return command
         }
 
-        if let pending {
-            let read = snapshot?.receipts.contains(FlowReceipt(.setLanguage, pending.id)) == true
-            guard read || now.timeIntervalSince(pending.sentAt) > FlowTiming.commandMaxAge else { return nil }
-            self.pending = nil
-        }
-
-        if let snapshot, snapshot.hasLiveSession(at: now) {
-            language = snapshot.language
-        }
+        language = snapshot.language
         return nil
     }
 }

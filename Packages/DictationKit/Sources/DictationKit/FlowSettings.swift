@@ -105,6 +105,7 @@ public final class SettingsStore: @unchecked Sendable {
     static let keyboardSeenKey = "keyboardSeenAt"
     static let debugAudioFileKey = "debugAudioFile"
     static let keyboardHandledResultsKey = "keyboardHandledResults"
+    private static let keyboardLanguageChangeKey = "keyboardLanguageChange"
     /// The most handled results remembered: far more than `FlowSnapshot.results` can hold.
     static let maxHandledResults = 50
 
@@ -119,9 +120,7 @@ public final class SettingsStore: @unchecked Sendable {
 
     public func load() -> FlowSettings {
         var s = FlowSettings()
-        if let raw = defaults.string(forKey: Key.language.rawValue), let value = SpeechLanguage(rawValue: raw) {
-            s.language = value
-        }
+        s.language = storedKeyboardLanguage().language
 
         if let raw = defaults.string(forKey: Key.englishTier.rawValue), let value = SpeechTier(rawValue: raw) {
             s.englishTier = value
@@ -162,7 +161,11 @@ public final class SettingsStore: @unchecked Sendable {
             }
         }
 
-        set(.language, \.language) { settings.language.rawValue }
+        if current.language != settings.language {
+            defaults.set(settings.language.rawValue, forKey: Key.language.rawValue)
+            // A newer explicit setting in the app supersedes the keyboard's outstanding choice.
+            defaults.removeObject(forKey: Self.keyboardLanguageChangeKey)
+        }
         set(.englishTier, \.englishTier) { settings.englishTier.rawValue }
         set(.hindiEnglishTier, \.hindiEnglishTier) { settings.hindiEnglishTier.rawValue }
         set(.typeAsISpeak, \.typeAsISpeak) { settings.typeAsISpeak }
@@ -199,9 +202,39 @@ public final class SettingsStore: @unchecked Sendable {
 
         defaults.removeObject(forKey: Self.keyboardFullAccessKey)
         defaults.removeObject(forKey: Self.keyboardSeenKey)
+        defaults.removeObject(forKey: Self.keyboardLanguageChangeKey)
     }
 
     // MARK: Written by the keyboard
+
+    private func storedKeyboardLanguage() -> KeyboardLanguage {
+        if let data = defaults.data(forKey: Self.keyboardLanguageChangeKey),
+           let outstanding = try? JSONDecoder().decode(KeyboardLanguage.self, from: data) {
+            return outstanding
+        }
+        let saved = defaults.string(forKey: Key.language.rawValue).flatMap(SpeechLanguage.init(rawValue:))
+        return KeyboardLanguage(saved ?? .english)
+    }
+
+    /// Restores the latest choice on every keyboard (including a replacement extension process) and persists the
+    /// command identity *before* the caller sends it. Normal reads and repeated snapshots don't write preferences.
+    public func keyboardLanguage(
+        with snapshot: FlowSnapshot?, togglingFrom displayed: SpeechLanguage? = nil, now: Date = Date()
+    ) -> (language: SpeechLanguage, command: FlowCommand?) {
+        let previous = storedKeyboardLanguage()
+        var state = displayed.map(KeyboardLanguage.init) ?? previous
+        let command = displayed == nil ? state.sync(with: snapshot, now: now) : state.toggle(with: snapshot, now: now)
+        if state.hasPendingChoice, state != previous, let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: Self.keyboardLanguageChangeKey)
+        }
+        if displayed != nil || (previous.hasPendingChoice && !state.hasPendingChoice) {
+            defaults.set(state.language.rawValue, forKey: Key.language.rawValue)
+        }
+        if previous.hasPendingChoice && !state.hasPendingChoice {
+            defaults.removeObject(forKey: Self.keyboardLanguageChangeKey)
+        }
+        return (state.language, command)
+    }
 
     /// The keyboard was shown; with Full Access it can write here, so `keyboardHasFullAccess` turns true.
     public func noteKeyboardShown(hasFullAccess: Bool, now: Date = Date()) {

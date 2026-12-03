@@ -444,7 +444,7 @@ public struct FlowSessionMachine: Sendable {
             var effects: [FlowEffect] = [.acknowledged(requestID: requestID, delivery: delivery)]
             // Typed or thrown away: no keyboard is offered it again. Kept in History instead: still offered to a
             // keyboard (one started later may type it) until it's too old.
-            if delivery != .savedToHistory, keyboardResults.contains(where: { $0.requestID == requestID }) {
+            if delivery == .inserted || delivery == .discarded, keyboardResults.contains(where: { $0.requestID == requestID }) {
                 keyboardResults.removeAll { $0.requestID == requestID }
                 effects.append(.publish(.state))
             }
