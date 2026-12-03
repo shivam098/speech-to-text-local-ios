@@ -22,6 +22,9 @@
 # package's resource bundle (`OfflineSpeechNotices` in Swift). `--notices` rebuilds the engines' two notices from
 # licence files pinned by SHA-256 (git then shows no change unless a pin changed).
 #
+# Runs take turns (build/engines/.lock: one waits while another, two builds at once say, finishes). Each unpacks and
+# builds in a folder of its own (build/engines/run.<pid>), and Engines/ and the notices are replaced only when complete.
+#
 # Usage: scripts/fetch-engines.sh [--force] [--notices]
 #   --force    download and repackage again even when Engines/ matches the pins
 #   --notices  also rewrite whisper-NOTICE.txt and SherpaOnnxC-NOTICE.txt (needs the network)
@@ -108,7 +111,7 @@ for arg in "$@"; do
   case $arg in
     --force) force=1 ;;
     --notices) write_notices=1 ;;
-    -h | --help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "fetch-engines: unknown option $arg" >&2; exit 2 ;;
   esac
 done
@@ -119,6 +122,37 @@ for tool in curl shasum unzip xcodebuild lipo nm vtool; do
     exit 1
   fi
 done
+
+# One run at a time: the lock on file descriptor 9 is held until the script exits. (lockf on a descriptor fails with
+# 75, EX_TEMPFAIL, when another process holds the lock, and with 64 where it can't take a descriptor.)
+mkdir -p "$work"
+exec 9>> "$work/.lock"
+lock_status=127
+if command -v lockf > /dev/null; then
+  lock_status=0
+  lockf -s -t 0 9 2> /dev/null || lock_status=$?
+  if [[ $lock_status == 75 ]]; then
+    echo "fetch-engines: waiting for another fetch-engines.sh run to finish"
+    lock_status=0
+    lockf -s 9 2> /dev/null || lock_status=$?
+  fi
+fi
+
+if [[ $lock_status == 0 ]]; then
+  # What runs that were stopped left behind (and the folders of this script's versions before run.<pid>).
+  rm -rf "$work"/run.* "$work/unpacked" "$work/out" "$work/licenses"
+else
+  echo "fetch-engines: warning: couldn't lock $work/.lock (lockf: $lock_status), so another run may work at the" \
+    "same time" >&2
+fi
+
+run=$work/run.$$
+partial=""
+rm -rf "$run"
+mkdir -p "$run"
+trap 'rm -rf "$run" ${partial:+"$partial"}' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 sha256() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
 
@@ -132,7 +166,8 @@ check_file() {
   fi
 }
 
-# fetch URL NAME SHA256: downloads into $downloads, unless a file with that hash is already there.
+# fetch URL NAME SHA256: downloads into $downloads, unless a file with that hash is already there. The download is
+# moved into place once verified, so a run that shares the folder (STT_ENGINE_DOWNLOADS) never sees part of it.
 fetch() {
   local file=$downloads/$2
   mkdir -p "$downloads"
@@ -141,9 +176,11 @@ fetch() {
   fi
 
   echo "fetch-engines: downloading $1"
-  curl --fail --location --silent --show-error --retry 5 --retry-all-errors --output "$file.part" "$1"
-  check_file "$file.part" "$3"
-  mv "$file.part" "$file"
+  partial=$file.part.$$
+  curl --fail --location --silent --show-error --retry 5 --retry-all-errors --output "$partial" "$1"
+  check_file "$partial" "$3"
+  mv -f "$partial" "$file"
+  partial=""
 }
 
 # check_slice BINARY PLATFORM ARCHS SYMBOLS: the Mach-O is built for PLATFORM (IOS or IOSSIMULATOR), has exactly the
@@ -174,7 +211,7 @@ check_slice() {
 }
 
 # repackage NAME SOURCE: the iOS device and Simulator slices of the xcframework SOURCE, with their dSYMs where SOURCE
-# has them, as $work/out/NAME.xcframework.
+# has them, as $run/Engines/NAME.xcframework.
 repackage() {
   local name=$1 source=$2 args=() id
   for id in ios-arm64 ios-arm64_x86_64-simulator; do
@@ -186,7 +223,7 @@ repackage() {
     fi
   done
 
-  xcodebuild -create-xcframework "${args[@]}" -output "$work/out/$name.xcframework" > /dev/null
+  xcodebuild -create-xcframework "${args[@]}" -output "$run/Engines/$name.xcframework" > /dev/null
 }
 
 pins="whisper.cpp $whisper_version $whisper_commit $whisper_zip $whisper_sha256
@@ -200,12 +237,11 @@ else
   fetch "$whisper_url" "$whisper_zip" "$whisper_sha256"
   fetch "$sherpa_url" "$sherpa_zip" "$sherpa_sha256"
 
-  rm -rf "$work/unpacked" "$work/out"
-  mkdir -p "$work/unpacked/whisper" "$work/unpacked/sherpa" "$work/out"
-  unzip -q "$downloads/$whisper_zip" -d "$work/unpacked/whisper"
-  unzip -q "$downloads/$sherpa_zip" -d "$work/unpacked/sherpa"
-  whisper_source=$work/unpacked/whisper/build-apple/whisper.xcframework
-  sherpa_source=$work/unpacked/sherpa/SherpaOnnxC.xcframework
+  mkdir -p "$run/unpacked/whisper" "$run/unpacked/sherpa" "$run/Engines"
+  unzip -q "$downloads/$whisper_zip" -d "$run/unpacked/whisper"
+  unzip -q "$downloads/$sherpa_zip" -d "$run/unpacked/sherpa"
+  whisper_source=$run/unpacked/whisper/build-apple/whisper.xcframework
+  sherpa_source=$run/unpacked/sherpa/SherpaOnnxC.xcframework
 
   for id in ios-arm64 ios-arm64_x86_64-simulator; do
     check_file "$whisper_source/$id/whisper.framework/Headers/whisper.h" "$whisper_header_sha256"
@@ -222,11 +258,14 @@ else
   repackage whisper "$whisper_source"
   repackage SherpaOnnxC "$sherpa_source"
 
-  rm -rf "$engines"
-  mkdir -p "$engines"
-  mv "$work/out/whisper.xcframework" "$work/out/SherpaOnnxC.xcframework" "$engines/"
-  printf '%s\n' "$pins" > "$engines/PINS"
-  rm -rf "$work/unpacked" "$work/out"
+  printf '%s\n' "$pins" > "$run/Engines/PINS"
+
+  # Swaps in the complete folder.
+  if [[ -e $engines ]]; then
+    mv "$engines" "$run/previous"
+  fi
+
+  mv "$run/Engines" "$engines"
   echo "fetch-engines: Engines/whisper.xcframework (whisper.cpp $whisper_version) and" \
     "Engines/SherpaOnnxC.xcframework (sherpa-onnx $sherpa_version, ONNX Runtime $onnxruntime_version) are ready"
 fi
@@ -242,9 +281,8 @@ if [[ $write_notices == 0 ]]; then
   exit 0
 fi
 
-# The engines' notices, from licence files pinned by SHA-256.
-licenses=$work/licenses
-rm -rf "$licenses"
+# The engines' notices, from licence files pinned by SHA-256, written in $run and then moved into place.
+licenses=$run/licenses
 mkdir -p "$licenses" "$notices"
 
 # license URL NAME SHA256
@@ -267,7 +305,7 @@ license "$github/ggml-org/whisper.cpp/$whisper_commit/LICENSE" whisper-LICENSE "
   echo "slices are used, unmodified. whisper.cpp and ggml are under the license that follows."
   section "whisper.cpp and ggml"
   cat "$licenses/whisper-LICENSE"
-} > "$notices/whisper-NOTICE.txt"
+} > "$run/whisper-NOTICE.txt"
 
 license "$github/k2-fsa/sherpa-onnx/$sherpa_commit/LICENSE" LICENSE "$sherpa_license_sha256"
 license "$github/mborgerding/kissfft/$kissfft_commit/COPYING" kissfft-COPYING \
@@ -366,7 +404,7 @@ fi
   cat "$licenses/onnxruntime/LICENSE"
   section "ONNX Runtime: third-party notices"
   cat "$licenses/onnxruntime/ThirdPartyNotices.txt"
-} > "$notices/SherpaOnnxC-NOTICE.txt"
+} > "$run/SherpaOnnxC-NOTICE.txt"
 
-rm -rf "$licenses"
+mv -f "$run/whisper-NOTICE.txt" "$run/SherpaOnnxC-NOTICE.txt" "$notices/"
 echo "fetch-engines: wrote whisper-NOTICE.txt and SherpaOnnxC-NOTICE.txt in $notices"
