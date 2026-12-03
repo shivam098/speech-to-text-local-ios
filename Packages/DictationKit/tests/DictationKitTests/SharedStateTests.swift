@@ -360,6 +360,42 @@ final class SettingsStoreTests: XCTestCase {
         restarted.noteHandled(older.requestID)
         XCTAssertNil(snapshot.offer(excluding: SettingsStore(defaults: defaults).handledResults(), at: now))
     }
+
+    /// Showing a chip settles nothing: a newer result is offered first, and once it's typed or dismissed the one
+    /// before it comes back, until it's too old.
+    func testANewerResultNeverStrandsTheOneBeforeIt() {
+        let now = Date()
+        let first = DictationResult(
+            requestID: UUID(), outcome: .text, phrases: ["One."], text: "One.", hostID: "notes",
+            finishedAt: now.addingTimeInterval(-30))
+        let second = DictationResult(
+            requestID: UUID(), outcome: .text, phrases: ["Two."], text: "Two.", hostID: "mail", finishedAt: now)
+        let snapshot = FlowSnapshot(heartbeat: now, results: [first, second])
+
+        let chip = FlowSnapshot.insertOffer(in: snapshot, shown: first, settled: [], at: now)
+        XCTAssertEqual(chip, second)
+        XCTAssertEqual(FlowSnapshot.insertOffer(in: snapshot, shown: chip, settled: [second.requestID], at: now), first)
+        let expired = now.addingTimeInterval(FlowTiming.offerTimeout - 29)
+        XCTAssertNil(FlowSnapshot.insertOffer(in: snapshot, shown: first, settled: [second.requestID], at: expired))
+    }
+
+    /// A snapshot that can't be read proves nothing: the chip shown stays until it's settled or too old. Tapped, it's
+    /// checked against a snapshot just read.
+    func testTheChipIsCheckedAgainWhenTapped() {
+        let now = Date()
+        let shown = DictationResult(
+            requestID: UUID(), outcome: .text, phrases: ["One."], text: "One.", hostID: "notes", finishedAt: now)
+        XCTAssertEqual(FlowSnapshot.insertOffer(in: nil, shown: shown, settled: [], at: now), shown)
+        XCTAssertNil(FlowSnapshot.insertOffer(in: nil, shown: shown, settled: [shown.requestID], at: now))
+        XCTAssertNil(
+            FlowSnapshot.insertOffer(in: nil, shown: shown, settled: [], at: now + FlowTiming.offerTimeout))
+
+        let fresh = FlowSnapshot(heartbeat: now, results: [shown])
+        XCTAssertEqual(fresh.offered(shown.requestID, excluding: [], at: now), shown)
+        XCTAssertNil(fresh.offered(shown.requestID, excluding: [shown.requestID], at: now), "another keyboard typed it")
+        XCTAssertNil(fresh.offered(shown.requestID, excluding: [], at: now + FlowTiming.offerTimeout), "too old")
+        XCTAssertNil(FlowSnapshot(heartbeat: now).offered(shown.requestID, excluding: [], at: now), "the app dropped it")
+    }
 }
 
 final class SpeechModelInfoTests: XCTestCase {

@@ -114,6 +114,12 @@ final class FlowE2ETests: XCTestCase {
         screenshot("10-keyboard-other-app-history")
         XCTAssertFalse(fieldText(address).localizedCaseInsensitiveContains("testing"))
 
+        // Insert types it here after all, once: the chip goes.
+        safari.buttons["kb.insertPending"].tap()
+        let expected = expectation("E2E_EXPECT_EN", default: "testing|flow")
+        XCTAssertTrue(waitUntil { self.matches(self.fieldText(address), expected) }, "Insert: \(fieldText(address))")
+        XCTAssertTrue(waitUntil { !self.safari.buttons["kb.insertPending"].exists }, "the chip stayed")
+
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         openTab("History")
@@ -170,6 +176,7 @@ final class FlowE2ETests: XCTestCase {
         XCTAssertTrue(contacts.buttons["kb.mic"].waitForExistence(timeout: 10), "✕ didn't go back to the mic")
         sleep(2)
         XCTAssertEqual(typed(field), "", "✕ typed something")
+        XCTAssertFalse(contacts.buttons["kb.insertPending"].exists, "✕ offered its text")
 
         contacts.buttons["kb.mic"].tap()
         XCTAssertTrue(contacts.descendants(matching: .any)["kb.timer"].waitForExistence(timeout: 10))

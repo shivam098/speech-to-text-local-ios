@@ -21,7 +21,8 @@ final class KeyboardModel: ObservableObject {
     @Published private(set) var level: Float = 0
     @Published private(set) var startedAt: Date?
     @Published private(set) var language: SpeechLanguage
-    /// A dictation that wasn't typed here (it was started in another app or text box): "Insert here".
+    /// A keyboard dictation that wasn't typed (it ended in another app or text box, or while the keyboard was
+    /// closed): "Insert: …". Worked out again from every snapshot read (`FlowSnapshot.insertOffer`).
     @Published private(set) var pendingInsert: DictationResult?
     @Published private(set) var canUndo = false
     /// The clock key's list: recent dictations from History (the start of each), to type again.
@@ -42,9 +43,9 @@ final class KeyboardModel: ObservableObject {
     private var typing: (requestID: UUID, live: LiveTyping, typed: TypedText?)?
     /// The last text typed here (a dictation, or one from History), for undo.
     private var lastInsert: TypedText?
-    /// Keyboard results offered or typed here; the typed and dismissed ones are remembered across keyboard processes
-    /// (`SettingsStore.handledResults`), so they're never offered again.
-    private var handled: Set<UUID>
+    /// Keyboard results typed or dismissed (or cancelled with ✕) by any keyboard (`SettingsStore.handledResults`,
+    /// shared by keyboard processes): never offered again. Showing one as a chip settles nothing.
+    private var settledResults: Set<UUID>
     private var languageChangedAt: Date?
     private var deleteTimer: Timer?
     private var deleteRepeats = 0
@@ -54,7 +55,7 @@ final class KeyboardModel: ObservableObject {
         machine = KeyboardFlowMachine(now: now)
         state = machine.state
         language = SettingsStore.shared.load().language
-        handled = SettingsStore.shared.handledResults()
+        settledResults = SettingsStore.shared.handledResults()
     }
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
@@ -77,6 +78,8 @@ final class KeyboardModel: ObservableObject {
         if full {
             store.noteKeyboardShown(hasFullAccess: true)
             language = store.load().language
+            // Another keyboard process may have typed or dismissed results meanwhile.
+            settledResults = store.handledResults()
             if observation == nil {
                 observation = DarwinNotifier.shared.observe(FlowSignal.appToKeyboard) { [weak self] _ in
                     MainActor.assumeIsolated { self?.readSnapshot() }
@@ -165,7 +168,14 @@ final class KeyboardModel: ObservableObject {
 
     func cancelTapped() {
         notice = nil
+        let id = machine.state.requestID
         run(machine.handle(.cancelTapped(now: Date())))
+        if let id {
+            // Its text may be finished already (the app hadn't read ✕ yet): thrown away, not offered as "Insert".
+            settled(id, .discarded)
+            sync()
+        }
+
         haptic(.light)
     }
 
@@ -251,30 +261,43 @@ final class KeyboardModel: ObservableObject {
         haptic(.light)
     }
 
-    /// Types a dictation that was kept in History (started in another app or text box) here.
+    /// Types the dictation on the "Insert" chip here, if it's still on offer: checked again against the snapshot as
+    /// it is now (another keyboard may have typed it, or it's too old).
     func insertPending() {
         notice = nil
-        guard let result = pendingInsert, let proxy else { return }
+        guard let shown = pendingInsert, let proxy else { return }
+        settledResults = store.handledResults()
+        guard let fresh = mailbox.readSnapshot() else {
+            notice = "Couldn't reach the app. Try again."
+            return
+        }
+
+        guard let result = fresh.offered(shown.requestID, excluding: settledResults, at: Date()) else {
+            notice = "That dictation can no longer be inserted."
+            readSnapshot()
+            return
+        }
+
         let typing = DictationText.liveTyping(
             textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
         var typed: TypedText?
         type(typing.finish(result.phrases), noting: &typed)
         lastInsert = typed
-        pendingInsert = nil
         settled(result.requestID, .inserted)
+        sync()
         syncUndo()
         haptic(.medium)
     }
 
     func dismissPending() {
         guard let result = pendingInsert else { return }
-        pendingInsert = nil
         settled(result.requestID, .discarded)
+        sync()
     }
 
     /// A keyboard result was typed or thrown away: the app drops it from the snapshot, and no keyboard offers it again.
     private func settled(_ requestID: UUID, _ delivery: FlowCommand.Delivery) {
-        handled.insert(requestID)
+        settledResults.insert(requestID)
         store.noteHandled(requestID)
         send(.ack(requestID, delivery))
     }
@@ -361,9 +384,12 @@ final class KeyboardModel: ObservableObject {
         }
 
         // A keyboard dictation that ended while this keyboard wasn't looking (closed, or in another app): offered here.
-        if !state.isDictating, pendingInsert == nil, let result = machine.snapshot?.offer(excluding: handled, at: Date()) {
-            handled.insert(result.requestID)
-            pendingInsert = result
+        let offer = state.isDictating
+            ? nil
+            : FlowSnapshot.insertOffer(
+                in: machine.snapshot, shown: pendingInsert, settled: settledResults, at: Date())
+        if pendingInsert != offer {
+            pendingInsert = offer
         }
     }
 
@@ -396,7 +422,6 @@ final class KeyboardModel: ObservableObject {
     }
 
     private func deliver(_ result: DictationResult, insert: Bool) {
-        handled.insert(result.requestID)
         defer {
             typing = nil
             preview = ""
@@ -404,7 +429,7 @@ final class KeyboardModel: ObservableObject {
         }
 
         guard insert, canType(into: result.hostID), let proxy else {
-            pendingInsert = result
+            // Kept for an "Insert" chip (`sync`), here or in the text box it was meant for.
             send(.ack(result.requestID, .savedToHistory))
             return
         }

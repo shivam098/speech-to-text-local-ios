@@ -262,6 +262,29 @@ public struct FlowSnapshot: Codable, Equatable, Sendable {
         results.last { $0.isOfferedToKeyboards(at: now) && !handled.contains($0.requestID) }
     }
 
+    /// The keyboard's "Insert: …" chip, worked out again from every read: the newest dictation no keyboard typed or
+    /// dismissed (`settled`), still recent enough. Only typing or dismissing settles one, so then the one before it is
+    /// offered: none is lost to a newer one. An unreadable snapshot (nil) proves nothing, so the chip `shown` stays
+    /// until it's settled or too old.
+    public static func insertOffer(
+        in snapshot: FlowSnapshot?, shown: DictationResult?, settled: Set<UUID>, at now: Date
+    ) -> DictationResult? {
+        guard let snapshot else {
+            guard let shown, shown.isOfferedToKeyboards(at: now), !settled.contains(shown.requestID) else { return nil }
+            return shown
+        }
+
+        return snapshot.offer(excluding: settled, at: now)
+    }
+
+    /// A chip tapped, checked against a snapshot just read: the app still has it, no keyboard typed or dismissed it,
+    /// and it isn't too old.
+    public func offered(_ requestID: UUID, excluding settled: Set<UUID>, at now: Date) -> DictationResult? {
+        guard !settled.contains(requestID), let result = result(for: requestID), result.isOfferedToKeyboards(at: now)
+        else { return nil }
+        return result
+    }
+
     /// The app answered recently: it's running (a session keeps it running in the background).
     public func isAlive(at now: Date) -> Bool {
         now.timeIntervalSince(heartbeat) <= FlowTiming.heartbeatStaleAfter
