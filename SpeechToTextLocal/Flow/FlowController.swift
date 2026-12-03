@@ -183,6 +183,8 @@ final class FlowController: ObservableObject {
 
     func sceneEnteredBackground() {
         isAppActive = false
+        // iOS allows no GPU work in the background, and a dictation may still be finishing there.
+        recorder?.stopUsingGPU()
         if let active = machine.active, active.owner == .app, !active.stopping {
             // A dictation in the app ends when the app is left: what was said is kept.
             send(.command(.stop(active.progress.requestID), from: .app, now: Date()))

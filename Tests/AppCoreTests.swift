@@ -228,8 +228,8 @@ final class FlowControllerTests: XCTestCase {
     private var store: SettingsStore { SettingsStore(defaults: UserDefaults(suiteName: suite)!) }
 
     @MainActor
-    private func makeFlow() -> FlowController {
-        FlowController(engine: StubSpeechEngine(), settingsStore: store, paths: FlowPaths(root: root))
+    private func makeFlow(engine: SpeechEngine = StubSpeechEngine()) -> FlowController {
+        FlowController(engine: engine, settingsStore: store, paths: FlowPaths(root: root))
     }
 
     @MainActor
@@ -260,7 +260,8 @@ final class FlowControllerTests: XCTestCase {
         let audio = root.appendingPathComponent("speech.wav")
         try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
         UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
-        let flow = makeFlow()
+        let engine = GPUWatchingEngine()
+        let flow = makeFlow(engine: engine)
         let mailbox = FlowMailbox(paths: FlowPaths(root: root))
 
         flow.startSession()
@@ -287,9 +288,74 @@ final class FlowControllerTests: XCTestCase {
         try mailbox.send(.ack(id, .inserted))
         flow.drainInbox()
         XCTAssertEqual(flow.lastDelivery?.delivery, .inserted)
+        // The app is in the background during a session, where iOS allows no GPU work.
+        XCTAssertTrue(engine.calls.contains { $0.call == "transcribe" })
+        XCTAssertFalse(engine.calls.contains { $0.allowGPU }, "\(engine.calls)")
 
         flow.endSession()
         XCTAssertEqual(mailbox.readSnapshot()?.phase, .off)
         XCTAssertEqual(flow.lastEnd, .user)
+    }
+
+    /// A dictation in the app may use the GPU, but if the app is left before it's finished, the rest runs on the CPU.
+    @MainActor
+    func testADictationInTheAppFinishesOnTheCPUWhenTheAppIsLeft() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let engine = GPUWatchingEngine()
+        let flow = makeFlow(engine: engine)
+
+        let dictation = Task { await flow.dictateInApp(source: HistoryStore.sourcePad, autoStop: false) }
+        try await wait("the model") { engine.calls.contains { $0.call == "load" } }
+        XCTAssertEqual(engine.calls.first?.call, "load")
+        XCTAssertEqual(engine.calls.first?.allowGPU, true)
+        try await Task.sleep(nanoseconds: 2_500_000_000)
+
+        flow.sceneEnteredBackground()
+        let result = await dictation.value
+        XCTAssertEqual(result.outcome, .text)
+        let lastLoad = try XCTUnwrap(engine.calls.lastIndex { $0.call == "load" })
+        XCTAssertFalse(engine.calls[lastLoad].allowGPU, "the model wasn't moved to the CPU: \(engine.calls)")
+        let finishing = engine.calls[(lastLoad + 1)...]
+        XCTAssertTrue(finishing.contains { $0.call == "transcribe" }, "\(engine.calls)")
+        XCTAssertFalse(finishing.contains { $0.allowGPU }, "\(engine.calls)")
+    }
+}
+
+/// The stub, noting whether each load and transcription was allowed the GPU.
+private final class GPUWatchingEngine: SpeechEngine, @unchecked Sendable {
+    private let stub = StubSpeechEngine()
+    private let lock = NSLock()
+    private var log: [(call: String, allowGPU: Bool)] = []
+
+    var calls: [(call: String, allowGPU: Bool)] { lock.withLock { log } }
+    var name: String { stub.name }
+    var isStub: Bool { stub.isStub }
+    var models: [SpeechModelInfo] { stub.models }
+
+    func isInstalled(_ model: SpeechModelInfo) -> Bool { stub.isInstalled(model) }
+
+    func load(_ model: SpeechModelInfo, allowGPU: Bool) async throws {
+        note("load", allowGPU)
+        try await stub.load(model, allowGPU: allowGPU)
+    }
+
+    func unload() async {
+        await stub.unload()
+    }
+
+    func transcribe(_ samples: [Float], options: EngineOptions) async throws -> String {
+        note("transcribe", options.allowGPU)
+        return try await stub.transcribe(samples, options: options)
+    }
+
+    func makeStream(options: EngineOptions) async throws -> SpeechStreaming {
+        note("stream", options.allowGPU)
+        return try await stub.makeStream(options: options)
+    }
+
+    private func note(_ call: String, _ allowGPU: Bool) {
+        lock.withLock { log.append((call, allowGPU)) }
     }
 }

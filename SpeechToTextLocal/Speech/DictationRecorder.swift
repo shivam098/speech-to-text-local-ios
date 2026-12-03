@@ -1,5 +1,6 @@
 import DictationKit
 import Foundation
+import os
 import ThumbFreeCore
 
 /// How a dictation ended, as the recorder saw it.
@@ -36,6 +37,8 @@ actor DictationRecorder {
 
     nonisolated let config: Config
     nonisolated let buffer: SampleBuffer
+    /// `config.allowGPU` until the app leaves the screen, where iOS allows no GPU work.
+    private nonisolated let gpu: OSAllocatedUnfairLock<Bool>
     private let host: EngineHost
     private let report: @Sendable (_ phrases: [String], _ partial: String) -> Void
     private var loop: Task<Void, Never>?
@@ -59,10 +62,19 @@ actor DictationRecorder {
         self.report = report
         // A little past the limit: the session stops the dictation on its next tick.
         buffer = SampleBuffer(maxSeconds: config.maxSeconds + 5)
+        gpu = OSAllocatedUnfairLock(initialState: config.allowGPU)
     }
 
-    private var options: EngineOptions {
-        EngineOptions(vocabulary: config.vocabulary, allowGPU: config.allowGPU, maxSeconds: config.maxSeconds + 30)
+    /// The app has left the screen: the rest of the dictation, its final transcription too, runs on the CPU.
+    nonisolated func stopUsingGPU() {
+        gpu.withLock { $0 = false }
+    }
+
+    private nonisolated var allowGPU: Bool { gpu.withLock { $0 } }
+
+    /// Read at each call to the engine: a dictation still going when the app leaves the screen moves to the CPU.
+    private nonisolated var options: EngineOptions {
+        EngineOptions(vocabulary: config.vocabulary, allowGPU: allowGPU, maxSeconds: config.maxSeconds + 30)
     }
 
     private var usesStream: Bool {
@@ -110,7 +122,7 @@ actor DictationRecorder {
 
     private func run() async {
         do {
-            try await host.ensureLoaded(config.model, allowGPU: config.allowGPU)
+            try await host.ensureLoaded(config.model, allowGPU: allowGPU)
             guard !stopping, !cancelled else { return }
             if usesStream {
                 stream = try await host.engine.makeStream(options: options)
@@ -162,7 +174,6 @@ actor DictationRecorder {
 
     private func makePreview() -> DictationPreview {
         let engine = host.engine
-        let options = self.options
         let config = self.config
         let phrase: ([Float]) async throws -> String = { [self] audio in
             prepare(try await engine.transcribe(audio, options: options), samples: audio.count)
@@ -246,7 +257,7 @@ actor DictationRecorder {
             return streamedPhrases + [text]
         }
 
-        try await host.ensureLoaded(config.model, allowGPU: config.allowGPU)
+        try await host.ensureLoaded(config.model, allowGPU: allowGPU)
         var result: [String] = []
         var from = 0
         if config.typeAsISpeak, let preview {
