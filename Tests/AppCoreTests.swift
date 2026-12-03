@@ -560,6 +560,34 @@ final class FlowControllerTests: XCTestCase {
         flow.endSession()
     }
 
+    /// A call after the microphone was lost: the retry the lost microphone scheduled is dropped (it would try the
+    /// microphone mid-call, and end the session when that fails); the session stays paused until the call ends.
+    @MainActor
+    func testANewerInterruptionDropsTheRetryAndResumesWhenItEnds() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let flow = makeFlow(engine: WatchingEngine())
+        flow.inputRetryDelay = 1
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        flow.startSession()
+        try await wait("the session") { mailbox.readSnapshot()?.phase == .ready }
+
+        flow.interrupted(.inputLost("No input."))
+        flow.interrupted(.began)
+        let broken = root.appendingPathComponent("broken.wav")
+        try Data("not audio".utf8).write(to: broken)
+        UserDefaults.standard.set(broken.path, forKey: "DebugAudioFile")
+        try await Task.sleep(nanoseconds: 2_500_000_000)
+        XCTAssertEqual(mailbox.readSnapshot()?.phase, .paused, "the retry didn't run (it would have ended the session)")
+        XCTAssertEqual(mailbox.readSnapshot()?.message, "Paused: another app is using the microphone.")
+
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        flow.interrupted(.ended(shouldResume: true))
+        try await wait("the microphone back") { mailbox.readSnapshot()?.phase == .ready && flow.micActive }
+        flow.endSession()
+    }
+
     /// "End dictation session" during a keyboard dictation: the microphone goes off once its audio is in, the text is
     /// still written and kept, then the session ends.
     @MainActor
@@ -594,6 +622,80 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(flow.lastEnd, .user)
         let again = await flow.endSessionAndWait()
         XCTAssertEqual(again, .noSession)
+    }
+
+    /// "End dictation session" while a Start is on its way: End says the session was started again, not that the
+    /// microphone is off.
+    @MainActor
+    func testEndingReportsAStartThatCameMeanwhile() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let engine = WatchingEngine()
+        let flow = makeFlow(engine: engine)
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        flow.startSession()
+        try await wait("the session") { mailbox.readSnapshot()?.phase == .ready }
+        let id = UUID()
+        try mailbox.send(.start(id, language: .english, hostID: "notes"))
+        flow.drainInbox()
+        try await wait("listening") { mailbox.readSnapshot()?.dictation?.requestID == id }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+
+        let ending = Task { await flow.endSessionAndWait() }
+        for _ in 0..<1_000 where !flow.isEnding {
+            await Task.yield()
+        }
+
+        XCTAssertTrue(flow.isEnding)
+        flow.startSession()
+        let ended = await ending.value
+        XCTAssertEqual(ended, .startedAgain)
+        try await wait("on again", timeout: 15) { mailbox.readSnapshot()?.phase == .ready && flow.micActive }
+        XCTAssertEqual(mailbox.readSnapshot()?.result(for: id)?.outcome, .text)
+        flow.endSession()
+    }
+
+    /// Started again while the last dictation is written, with a microphone that won't come back: "Start dictation
+    /// session" says so at once, and the dictation is still written, kept and delivered before the session ends.
+    @MainActor
+    func testAMicrophoneThatWontStartAgainNeverCostsTheDictationBeingWritten() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let engine = WatchingEngine()
+        let flow = makeFlow(engine: engine)
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        flow.startSession()
+        try await wait("the session") { mailbox.readSnapshot()?.phase == .ready }
+
+        let id = UUID()
+        try mailbox.send(.start(id, language: .english, hostID: "notes"))
+        flow.drainInbox()
+        try await wait("listening") { mailbox.readSnapshot()?.dictation?.requestID == id }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        engine.transcribeDelay = 2_000_000_000
+        let ended = await flow.endSessionAndWait()
+        XCTAssertEqual(ended, .writingLastDictation)
+
+        let broken = root.appendingPathComponent("broken.wav")
+        try Data("not audio".utf8).write(to: broken)
+        UserDefaults.standard.set(broken.path, forKey: "DebugAudioFile")
+        let started = await flow.startSessionAndWait(timeout: 5)
+        guard case .failed(let message) = started else {
+            return XCTFail("\(started)")
+        }
+
+        XCTAssertTrue(message.hasPrefix("The microphone didn't start"), message)
+        XCTAssertEqual(mailbox.readSnapshot()?.phase, .transcribing, "answered before the dictation is written")
+        XCTAssertEqual(mailbox.readSnapshot()?.message, message)
+
+        try await wait("the end", timeout: 15) { mailbox.readSnapshot()?.phase == .off }
+        XCTAssertEqual(mailbox.readSnapshot()?.result(for: id)?.outcome, .text)
+        XCTAssertEqual(flow.history.load().map(\.text), ["Testing the flow."])
+        XCTAssertEqual(flow.lastEnd, .failed)
+        XCTAssertEqual(mailbox.readSnapshot()?.message, message)
+        XCTAssertFalse(flow.micActive)
     }
 
     /// "Start dictation session" finishes once the microphone is on, or fails with the reason.

@@ -34,6 +34,10 @@ enum SessionEndOutcome: Equatable {
     case writingLastDictation
     /// Ended, but the microphone stays on for a dictation in the app (the dictation pad).
     case micInUseByApp
+    /// Started again (by the keyboard, the app or the Action button) while it was ending: the session is on.
+    case startedAgain
+    /// Ended, but the microphone hadn't gone off when last checked (it's checked, never assumed).
+    case micStillOn
 }
 
 /// The flow session in the app: runs `FlowSessionMachine` with the real microphone, models, App Group mailbox and
@@ -85,6 +89,10 @@ final class FlowController: ObservableObject {
     private(set) var isAppActive = true
     /// How long after losing the microphone it's tried again.
     var inputRetryDelay: TimeInterval = 1
+    /// Each interruption event (a call, Siri, a lost input) is numbered: a retry scheduled by one is dropped once a
+    /// newer one came. While an interruption is on (`began` without its `ended`), only its end resumes the microphone.
+    private var interruptionEvent = 0
+    private var interruptionActive = false
 
     static let micOffMessage = "Microphone access is off. Turn it on in Settings › Speech To Text Local."
 
@@ -161,16 +169,22 @@ final class FlowController: ObservableObject {
     }
 
     /// "Start dictation session" (the intent): opens the session as the keyboard's link does, and waits until the
-    /// microphone is on, or the session failed (no microphone permission, say).
+    /// microphone is on, or its start attempt (or a newer one) failed (no microphone permission, say), even while the
+    /// session stays to finish a dictation.
     func startSessionAndWait(timeout: TimeInterval = 30) async -> SessionStartOutcome {
         open(FlowURL.startSession)
+        let attempt = machine.attempts
         let deadline = Date().addingTimeInterval(timeout)
         while true {
+            if let failure = machine.startFailure, failure.attempt >= attempt {
+                return .failed(failure.message)
+            }
+
             guard let session = machine.session else {
                 return .failed(machine.message ?? "The session ended before the microphone was on.")
             }
 
-            if session.ready && micActive {
+            if session.ready && session.preparing == nil && micActive {
                 return .ready
             }
 
@@ -179,19 +193,25 @@ final class FlowController: ObservableObject {
         }
     }
 
-    /// "End dictation session" (the intent): ends it, waits for a dictation being spoken to have its last words in,
-    /// and says how things are left.
+    /// "End dictation session" (the intent): ends it, waits for a dictation being spoken to have its last words in
+    /// and the microphone to go off, and says how things are left, as checked: a Start meanwhile is reported as one.
     func endSessionAndWait() async -> SessionEndOutcome {
         guard hasSession else { return .noSession }
+        let attempt = machine.attempts
         endSession()
         let deadline = Date().addingTimeInterval(2)
-        while !collectingFinalAudio.isEmpty && Date() < deadline {
+        while machine.attempts == attempt, Date() < deadline,
+              !collectingFinalAudio.isEmpty || (audio.isRunning && !machine.needsAudio) {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
 
         syncAudioState()
-        if micActive && machine.active?.owner == .app {
-            return .micInUseByApp
+        if machine.attempts != attempt {
+            return .startedAgain
+        }
+
+        if audio.isRunning {
+            return machine.needsAudio && machine.active?.owner == .app ? .micInUseByApp : .micStillOn
         }
 
         return isEnding ? .writingLastDictation : .ended
@@ -442,8 +462,8 @@ final class FlowController: ObservableObject {
 
     private func apply(_ effect: FlowEffect) {
         switch effect {
-        case .prepareSession:
-            Task { await prepareSession() }
+        case .prepareSession(let attempt):
+            Task { await prepareSession(attempt) }
         case .tearDownSession(let reason):
             tearDown(reason)
         case .beginRecording(let requestID, let language):
@@ -495,22 +515,27 @@ final class FlowController: ObservableObject {
         send(.level(level, now: Date()))
     }
 
-    private func prepareSession() async {
+    /// Start attempt `attempt`: the microphone on, then the model. An attempt the session no longer waits for (it was
+    /// ended, or started again, while the permission was asked) does nothing.
+    private func prepareSession(_ attempt: Int) async {
         if AudioPipeline.testAudioURL == nil, !(await requestMicPermission()) {
-            send(.sessionFailed(message: Self.micOffMessage, now: Date()))
+            send(.sessionFailed(attempt: attempt, message: Self.micOffMessage, now: Date()))
             return
         }
 
-        guard machine.session != nil else { return }
+        guard machine.session?.preparing == attempt else { return }
         do {
             try audio.start()
         } catch {
             Log.audio.error("audio didn't start: \(error.localizedDescription, privacy: .public)")
-            send(.sessionFailed(message: "The microphone didn't start: \(error.localizedDescription)", now: Date()))
+            send(.sessionFailed(
+                attempt: attempt, message: "The microphone didn't start: \(error.localizedDescription)", now: Date()))
             return
         }
 
-        send(.sessionReady(now: Date()))
+        // The microphone is ours again: whatever interruption held it is over.
+        interruptionActive = false
+        send(.sessionReady(attempt: attempt, now: Date()))
         preloadModel()
     }
 
@@ -705,22 +730,27 @@ final class FlowController: ObservableObject {
     /// The microphone stopped: what was said so far is finished and kept, and the session takes no dictation until
     /// the microphone is back (`FlowPhase.paused`).
     func interrupted(_ event: AudioPipeline.Interruption) {
+        interruptionEvent += 1
         switch event {
         case .began:
             Log.audio.info("interrupted")
+            interruptionActive = true
             send(.paused(reason: "Paused: another app is using the microphone.", now: Date()))
         case .inputLost(let reason):
             Log.audio.error("lost the microphone: \(reason, privacy: .public)")
             send(.paused(reason: "Paused: the microphone stopped. \(reason)", now: Date()))
-            // Tried once more when the new route has settled; then the session ends.
+            // Tried once more when the new route has settled, unless something newer happened meanwhile (a call:
+            // then its end resumes); if that fails, the session ends.
+            let event = interruptionEvent
             let session = machine.session?.id
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64((self?.inputRetryDelay ?? 1) * 1_000_000_000))
-                guard let self, session != nil, self.machine.session?.id == session,
-                      self.machine.session?.pausedReason != nil else { return }
+                guard let self, self.interruptionEvent == event, !self.interruptionActive, session != nil,
+                      self.machine.session?.id == session, self.machine.session?.pausedReason != nil else { return }
                 self.resumeAudio()
             }
         case .ended, .servicesReset:
+            interruptionActive = false
             resumeAudio()
         }
     }

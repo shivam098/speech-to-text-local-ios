@@ -15,9 +15,10 @@ public enum FlowEndReason: String, Codable, Sendable {
 public enum FlowEvent: Equatable, Sendable {
     /// Turn the session on (the app's button, the keyboard's "Start session" link, the intent).
     case startSession(now: Date)
-    /// The microphone is on: the session can take dictations.
-    case sessionReady(now: Date)
-    case sessionFailed(message: String, now: Date)
+    /// The microphone is on for start attempt `attempt` (`FlowEffect.prepareSession`): the session can take dictations.
+    case sessionReady(attempt: Int, now: Date)
+    /// Start attempt `attempt` couldn't turn the microphone on (no permission, or it didn't start).
+    case sessionFailed(attempt: Int, message: String, now: Date)
     case endSession(FlowEndReason, now: Date)
     /// The microphone stopped (a call or Siri took it, or it couldn't be restarted): the dictation being recorded is
     /// finished with what was heard, and none starts until `resumed`.
@@ -37,8 +38,9 @@ public enum FlowEvent: Equatable, Sendable {
 
 /// What the app must do after an event.
 public enum FlowEffect: Equatable, Sendable {
-    /// Turn the audio session and the microphone on, load the model (then send `sessionReady` or `sessionFailed`).
-    case prepareSession
+    /// Turn the audio session and the microphone on, load the model (then send `sessionReady` or `sessionFailed` with
+    /// this attempt: only the newest attempt's outcome counts).
+    case prepareSession(attempt: Int)
     /// Turn the microphone off (unless the app is still dictating on its own: `needsAudio`).
     case tearDownSession(FlowEndReason)
     case beginRecording(requestID: UUID, language: SpeechLanguage)
@@ -65,6 +67,18 @@ public struct FlowSessionMachine: Sendable {
         public var ready: Bool
         /// Why the microphone is paused (`FlowPhase.paused`), nil while it runs.
         public var pausedReason: String? = nil
+        /// The start attempt turning the microphone on (`FlowEffect.prepareSession`); nil once it's on, failed, or
+        /// the session was ended meanwhile.
+        public var preparing: Int? = nil
+        /// Why the microphone couldn't be turned on again while a dictation was being finished: the session ends with
+        /// it once that dictation is delivered.
+        public var failure: String? = nil
+    }
+
+    /// A start attempt that couldn't turn the microphone on.
+    public struct StartFailure: Equatable, Sendable {
+        public let attempt: Int
+        public let message: String
     }
 
     public struct Active: Equatable, Sendable {
@@ -90,6 +104,10 @@ public struct FlowSessionMachine: Sendable {
     public private(set) var message: String?
     /// The session ends once the dictation being finished is delivered.
     public private(set) var endAfterDictation: FlowEndReason?
+    /// Start attempts so far (each `prepareSession` carries its number).
+    public private(set) var attempts = 0
+    /// The newest start attempt that failed ("Start dictation session" waits for its own attempt, or a newer one).
+    public private(set) var startFailure: StartFailure?
     public var idleTimeout: TimeInterval
     public var maxDictation: TimeInterval
 
@@ -114,7 +132,15 @@ public struct FlowSessionMachine: Sendable {
     public var phase: FlowPhase {
         guard let session else { return .off }
         guard session.ready else { return .starting }
-        guard let active else { return session.pausedReason == nil ? .ready : .paused }
+        guard let active else {
+            if session.pausedReason != nil {
+                return .paused
+            }
+
+            // Started again after it was ending or paused: not ready until the microphone is on again.
+            return session.preparing == nil ? .ready : .starting
+        }
+
         return active.stopping ? .transcribing : .listening
     }
 
@@ -146,7 +172,7 @@ public struct FlowSessionMachine: Sendable {
             engineName: engineName,
             dictation: active?.progress,
             results: keyboardResults,
-            message: session?.pausedReason ?? message)
+            message: session?.failure ?? session?.pausedReason ?? message)
     }
 
     public mutating func handle(_ event: FlowEvent) -> [FlowEffect] {
@@ -154,21 +180,26 @@ public struct FlowSessionMachine: Sendable {
         case .startSession(let now):
             heartbeat = now
             lastActivity = now
-            if session != nil {
-                guard endAfterDictation != nil || session?.pausedReason != nil else { return [.publish(.state)] }
+            if let session {
+                guard endAfterDictation != nil || session.pausedReason != nil else { return [.publish(.state)] }
                 // Started again while it was ending (the microphone may be off already) or paused: the microphone is
-                // turned on again.
+                // turned on again, by a new attempt (an older attempt's outcome no longer counts).
+                attempts += 1
                 endAfterDictation = nil
                 message = nil
-                return [.prepareSession, .publish(.state)]
+                self.session?.failure = nil
+                self.session?.preparing = attempts
+                return [.prepareSession(attempt: attempts), .publish(.state)]
             }
 
-            session = Session(id: UUID(), startedAt: now, ready: false)
+            attempts += 1
+            session = Session(id: UUID(), startedAt: now, ready: false, preparing: attempts)
             message = nil
-            return [.prepareSession, .publish(.state)]
+            return [.prepareSession(attempt: attempts), .publish(.state)]
 
-        case .sessionReady(let now):
-            guard session != nil else { return [] }
+        case .sessionReady(let attempt, let now):
+            guard session?.preparing == attempt else { return [] }
+            session?.preparing = nil
             session?.ready = true
             session?.pausedReason = nil
             heartbeat = now
@@ -176,16 +207,34 @@ public struct FlowSessionMachine: Sendable {
             message = nil
             return [.publish(.state)]
 
-        case .sessionFailed(let text, let now):
-            guard session != nil else { return [] }
+        case .sessionFailed(let attempt, let text, let now):
+            guard session?.preparing == attempt else { return [] }
+            session?.preparing = nil
             heartbeat = now
+            startFailure = StartFailure(attempt: attempt, message: text)
+            if let active, active.owner == .keyboard {
+                // Started again while a dictation was being finished, and the microphone can't be had back: that
+                // dictation's audio is in, so it's still written and delivered; then the session ends with this.
+                session?.failure = text
+                endAfterDictation = .failed
+                if active.stopping {
+                    return [.publish(.state)]
+                }
+
+                self.active?.stopping = true
+                lastActivity = now
+                return [.finishRecording(requestID: active.progress.requestID), .publish(.state)]
+            }
+
             message = text
             return end(.failed, now: now)
 
         case .endSession(let reason, let now):
             guard session != nil else { return [] }
             heartbeat = now
-            if let active, active.owner == .keyboard, reason != .failed {
+            // A start attempt still turning the microphone on no longer counts.
+            session?.preparing = nil
+            if let active, active.owner == .keyboard {
                 // Whatever was said is still transcribed and kept; then the session ends. The microphone goes off as
                 // soon as the dictation's audio is in (`needsAudio`), before the text is written.
                 endAfterDictation = endAfterDictation ?? reason
@@ -308,7 +357,7 @@ public struct FlowSessionMachine: Sendable {
                 return [.publish(.state)]
             }
 
-            if owner == .keyboard && (session == nil || session?.ready == false) {
+            if owner == .keyboard && (session == nil || session?.ready == false || session?.preparing != nil) {
                 let error = session == nil ? nil : "The session is still starting."
                 return reject(
                     requestID, outcome: session == nil ? .noSession : .failed, error: error, owner: owner, now: now)
@@ -414,26 +463,14 @@ public struct FlowSessionMachine: Sendable {
         return [.publish(.result)]
     }
 
+    /// Never with a keyboard dictation on: its audio is in, so it's finished and delivered first (`endAfterDictation`).
+    /// The app's own dictation goes on without the session.
     private mutating func end(_ reason: FlowEndReason, now: Date) -> [FlowEffect] {
-        var effects: [FlowEffect] = []
-        if let active, active.owner == .keyboard {
-            // Only when the microphone failed: what was recorded can't be finished.
-            self.active = nil
-            let result = DictationResult(
-                requestID: active.progress.requestID, outcome: .failed, hostID: active.progress.hostID,
-                error: message ?? "The session ended.", finishedAt: now,
-                duration: now.timeIntervalSince(active.progress.startedAt))
-            keep(result, owner: .keyboard)
-            effects += [.cancelRecording(requestID: active.progress.requestID), .deliver(result, owner: .keyboard)]
-        }
-
+        let failure = session?.failure
         session = nil
         endAfterDictation = nil
         lastActivity = now
-        if reason != .failed {
-            message = nil
-        }
-
-        return effects + [.tearDownSession(reason), .publish(.state)]
+        message = reason == .failed ? failure ?? message : nil
+        return [.tearDownSession(reason), .publish(.state)]
     }
 }

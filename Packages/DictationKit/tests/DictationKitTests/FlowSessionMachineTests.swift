@@ -9,17 +9,17 @@ final class FlowSessionMachineTests: XCTestCase {
     private func readyMachine(idle: TimeInterval = 15 * 60, max: TimeInterval = 600) -> FlowSessionMachine {
         var m = FlowSessionMachine(language: .english, idleTimeout: idle, maxDictation: max, now: t0)
         _ = m.handle(.startSession(now: t0))
-        _ = m.handle(.sessionReady(now: t0))
+        _ = m.handle(.sessionReady(attempt: m.attempts, now: t0))
         return m
     }
 
     func testStartingASessionPreparesAudioAndBecomesReady() {
         var m = FlowSessionMachine(language: .english, now: t0)
         XCTAssertEqual(m.phase, .off)
-        XCTAssertEqual(m.handle(.startSession(now: t0)), [.prepareSession, .publish(.state)])
+        XCTAssertEqual(m.handle(.startSession(now: t0)), [.prepareSession(attempt: 1), .publish(.state)])
         XCTAssertEqual(m.phase, .starting)
         XCTAssertNotNil(m.snapshot.sessionID)
-        XCTAssertEqual(m.handle(.sessionReady(now: at(1))), [.publish(.state)])
+        XCTAssertEqual(m.handle(.sessionReady(attempt: 1, now: at(1))), [.publish(.state)])
         XCTAssertEqual(m.phase, .ready)
         XCTAssertEqual(m.snapshot.expiresAt, at(1 + 15 * 60))
 
@@ -206,25 +206,78 @@ final class FlowSessionMachineTests: XCTestCase {
         _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: t0), from: .keyboard, now: t0))
         _ = m.handle(.endSession(.user, now: at(2)))
         XCTAssertFalse(m.needsAudio)
-        XCTAssertEqual(m.handle(.startSession(now: at(3))), [.prepareSession, .publish(.state)])
+        XCTAssertEqual(m.handle(.startSession(now: at(3))), [.prepareSession(attempt: 2), .publish(.state)])
         XCTAssertNil(m.endAfterDictation)
         XCTAssertTrue(m.needsAudio)
         let result = DictationResult(requestID: id, outcome: .text, phrases: ["a"], text: "A.", finishedAt: at(4))
         XCTAssertEqual(m.handle(.finished(result, now: at(4))), [.deliver(result, owner: .keyboard), .publish(.result)])
+        XCTAssertEqual(m.phase, .starting, "no dictation until the microphone is on again")
+        let next = UUID()
+        _ = m.handle(.command(.start(next, language: .english, hostID: "d", at: at(5)), from: .keyboard, now: at(5)))
+        XCTAssertEqual(m.snapshot.result(for: next)?.error, "The session is still starting.")
+        XCTAssertEqual(m.handle(.sessionReady(attempt: 2, now: at(6))), [.publish(.state)])
         XCTAssertEqual(m.phase, .ready)
     }
 
-    func testAFailedMicrophoneDropsTheDictationWithAnError() {
+    /// Started again while the last dictation is written, and the microphone won't come back: the dictation is still
+    /// written and delivered (its audio is in), the failure is reported on its own, then the session ends with it.
+    func testAMicrophoneThatWontStartAgainNeverCostsTheDictationBeingWritten() {
         var m = readyMachine()
         let id = UUID()
         _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: t0), from: .keyboard, now: t0))
-        let effects = m.handle(.sessionFailed(message: "The microphone stopped.", now: at(2)))
-        XCTAssertEqual(effects.first, .cancelRecording(requestID: id))
-        XCTAssertTrue(effects.contains(.tearDownSession(.failed)))
-        XCTAssertEqual(m.snapshot.result(for: id)?.outcome, .failed)
-        XCTAssertEqual(m.snapshot.result(for: id)?.error, "The microphone stopped.")
-        XCTAssertEqual(m.snapshot.message, "The microphone stopped.")
+        _ = m.handle(.endSession(.user, now: at(2)))
+        XCTAssertEqual(m.handle(.startSession(now: at(3))), [.prepareSession(attempt: 2), .publish(.state)])
+        let failure = "The microphone didn't start: no input."
+        XCTAssertEqual(m.handle(.sessionFailed(attempt: 2, message: failure, now: at(4))), [.publish(.state)])
+        XCTAssertEqual(m.startFailure, .init(attempt: 2, message: failure))
+        XCTAssertEqual(m.phase, .transcribing, "still writing it")
+        XCTAssertEqual(m.endAfterDictation, .failed)
+        XCTAssertFalse(m.needsAudio)
+        XCTAssertEqual(m.snapshot.message, failure)
+        _ = m.handle(.status(nil))
+        XCTAssertEqual(m.snapshot.message, failure, "a model's news doesn't hide it")
+
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["Hi."], text: "Hi.", hostID: "d", finishedAt: at(5))
+        XCTAssertEqual(
+            m.handle(.finished(result, now: at(5))),
+            [.deliver(result, owner: .keyboard), .publish(.result), .tearDownSession(.failed), .publish(.state)])
+        XCTAssertEqual(m.snapshot.result(for: id), result)
         XCTAssertEqual(m.phase, .off)
+        XCTAssertEqual(m.snapshot.message, failure)
+
+        // Paused with nothing to finish: it just ends.
+        var paused = readyMachine()
+        _ = paused.handle(.paused(reason: "Paused: the microphone stopped.", now: at(1)))
+        _ = paused.handle(.startSession(now: at(2)))
+        XCTAssertEqual(
+            paused.handle(.sessionFailed(attempt: 2, message: failure, now: at(3))),
+            [.tearDownSession(.failed), .publish(.state)])
+        XCTAssertEqual(paused.snapshot.message, failure)
+    }
+
+    /// Each start attempt's outcome counts only while it's the session's newest: one that was ended, or started
+    /// again, meanwhile is ignored.
+    func testOnlyTheNewestStartAttemptCounts() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        _ = m.handle(.startSession(now: t0))
+        _ = m.handle(.endSession(.user, now: at(1)))
+        XCTAssertEqual(m.handle(.startSession(now: at(2))), [.prepareSession(attempt: 2), .publish(.state)])
+        XCTAssertEqual(m.handle(.sessionFailed(attempt: 1, message: "Old.", now: at(3))), [])
+        XCTAssertEqual(m.handle(.sessionReady(attempt: 1, now: at(3))), [])
+        XCTAssertEqual(m.phase, .starting)
+        XCTAssertNil(m.startFailure)
+        XCTAssertEqual(m.handle(.sessionReady(attempt: 2, now: at(4))), [.publish(.state)])
+        XCTAssertEqual(m.phase, .ready)
+
+        // Ended while a dictation is written, after it was started again: the newer attempt no longer counts either.
+        let id = UUID()
+        _ = m.handle(.command(.start(id, language: .english, hostID: "d", at: at(5)), from: .keyboard, now: at(5)))
+        _ = m.handle(.endSession(.user, now: at(6)))
+        _ = m.handle(.startSession(now: at(7)))
+        _ = m.handle(.endSession(.user, now: at(8)))
+        XCTAssertEqual(m.handle(.sessionReady(attempt: 3, now: at(9))), [])
+        XCTAssertEqual(m.endAfterDictation, .user)
     }
 
     func testAKeyboardStartWhileTheSessionIsStillStartingFails() {
@@ -329,8 +382,8 @@ final class FlowSessionMachineTests: XCTestCase {
     func testStartingAPausedSessionTriesTheMicrophoneAgain() {
         var m = readyMachine()
         _ = m.handle(.paused(reason: "Paused: the microphone stopped.", now: at(1)))
-        XCTAssertEqual(m.handle(.startSession(now: at(2))), [.prepareSession, .publish(.state)])
-        XCTAssertEqual(m.handle(.sessionReady(now: at(3))), [.publish(.state)])
+        XCTAssertEqual(m.handle(.startSession(now: at(2))), [.prepareSession(attempt: 2), .publish(.state)])
+        XCTAssertEqual(m.handle(.sessionReady(attempt: 2, now: at(3))), [.publish(.state)])
         XCTAssertEqual(m.phase, .ready)
     }
 
