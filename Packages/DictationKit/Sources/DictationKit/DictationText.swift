@@ -5,22 +5,19 @@ import ThumbFreeCore
 /// each phrase is cleaned as it's recognized; formatting (filler words, spoken punctuation, word fixes, snippets,
 /// smart formatting) happens where it's typed, with the text box as context (`LiveTyping`).
 public enum DictationText {
-    /// A phrase as the text pipeline takes it: cleaned, Whisper's well-known hallucinations on short audio and
-    /// echoes of the word list dropped (`checkWhisperQuirks`, for the Whisper-based Hindi + English models), then near
-    /// misses of listed words written the way they're listed.
+    /// A phrase as the text pipeline takes it (the Mac's `DictationHost.prepare`): cleaned; dropped when it's one of
+    /// Whisper's well-known outputs on short noise (models that aren't streaming) or the word list read back (models
+    /// given the word list as a prompt); then near misses of listed words written the way they're listed.
     public static func prepare(
         _ raw: String?,
         samples: Int,
         vocabulary: [String],
-        checkWhisperQuirks: Bool
+        streaming: Bool,
+        vocabularyPrompted: Bool
     ) -> String {
         let text = TranscriptText.clean(raw)
-        if text.isEmpty {
-            return ""
-        }
-
-        if checkWhisperQuirks
-            && (Hallucinations.isLikely(text, samples) || (!vocabulary.isEmpty && Vocabulary.isEcho(text, vocabulary))) {
+        if text.isEmpty || (!streaming && Hallucinations.isLikely(text, samples))
+            || (vocabularyPrompted && !vocabulary.isEmpty && Vocabulary.isEcho(text, vocabulary)) {
             return ""
         }
 

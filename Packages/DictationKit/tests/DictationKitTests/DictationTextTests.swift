@@ -5,30 +5,27 @@ import ThumbFreeCore
 final class DictationTextTests: XCTestCase {
     private let words = ["GitHub Copilot", "Kubernetes", "vibe coding"]
 
-    func testPhrasesAreCleanedAndListedWordsSpelledAsListed() {
-        XCTAssertEqual(
-            DictationText.prepare(
-                "  Review the Kubirnets config.  ", samples: 48_000, vocabulary: words, checkWhisperQuirks: true),
-            "Review the Kubernetes config.")
-        XCTAssertEqual(DictationText.prepare(nil, samples: 0, vocabulary: words, checkWhisperQuirks: true), "")
+    private func prepare(_ raw: String?, samples: Int, streaming: Bool = false, prompted: Bool = true) -> String {
+        DictationText.prepare(
+            raw, samples: samples, vocabulary: words, streaming: streaming, vocabularyPrompted: prompted)
     }
 
-    func testWhisperQuirksAreDroppedOnlyForWhisperModels() {
-        // "Thank you for watching" on a second of noise, and the word list read back: Whisper's, not the speaker's.
+    func testPhrasesAreCleanedAndListedWordsSpelledAsListed() {
+        XCTAssertEqual(prepare("  Review the Kubirnets config.  ", samples: 48_000), "Review the Kubernetes config.")
+        XCTAssertEqual(prepare("Review the Kubirnets config.", samples: 0, streaming: true), "Review the Kubernetes config.")
+        XCTAssertEqual(prepare(nil, samples: 0), "")
+    }
+
+    func testWhisperQuirksAreDroppedAsOnTheMac() {
+        // "Thank you for watching" on a second of noise: not from a streaming model, which doesn't make it up.
+        XCTAssertEqual(prepare("Thank you for watching!", samples: 16_000), "")
+        XCTAssertEqual(prepare("Thank you for watching!", samples: 16_000, streaming: true), "Thank you for watching!")
+        XCTAssertEqual(prepare("Thank you for watching!", samples: 80_000), "Thank you for watching!", "long audio: said")
+        // The word list read back, by a model it was given to as a prompt.
+        XCTAssertEqual(prepare("GitHub Copilot, Kubernetes, vibe coding", samples: 64_000), "")
         XCTAssertEqual(
-            DictationText.prepare("Thank you for watching!", samples: 16_000, vocabulary: [], checkWhisperQuirks: true),
-            "")
-        XCTAssertEqual(
-            DictationText.prepare(
-                "GitHub Copilot, Kubernetes, vibe coding", samples: 64_000, vocabulary: words,
-                checkWhisperQuirks: true),
-            "")
-        XCTAssertEqual(
-            DictationText.prepare("Thank you for watching!", samples: 16_000, vocabulary: [], checkWhisperQuirks: false),
-            "Thank you for watching!")
-        XCTAssertEqual(
-            DictationText.prepare("Thank you for watching!", samples: 80_000, vocabulary: [], checkWhisperQuirks: true),
-            "Thank you for watching!", "long audio: it was said")
+            prepare("GitHub Copilot, Kubernetes, vibe coding", samples: 64_000, prompted: false),
+            "GitHub Copilot, Kubernetes, vibe coding")
     }
 
     func testTheLastPhraseWithWordsEndsTheSentence() {
