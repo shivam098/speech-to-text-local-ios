@@ -89,6 +89,7 @@ public struct FlowSessionMachine: Sendable {
 
     /// The most keyboard results kept for the keyboards at once.
     static let maxKeptResults = 10
+    static let maxReceipts = 16
 
     public private(set) var session: Session?
     public private(set) var active: Active?
@@ -99,6 +100,8 @@ public struct FlowSessionMachine: Sendable {
     public private(set) var lastResult: DictationResult?
     /// The keyboard's results, for the snapshot (`FlowSnapshot.results`).
     public private(set) var keyboardResults: [DictationResult] = []
+    /// The keyboards' latest commands read (`FlowSnapshot.receipts`).
+    private var receipts: [FlowReceipt] = []
     public private(set) var lastActivity: Date
     public private(set) var heartbeat: Date
     public private(set) var message: String?
@@ -172,7 +175,8 @@ public struct FlowSessionMachine: Sendable {
             engineName: engineName,
             dictation: active?.progress,
             results: keyboardResults,
-            message: session?.failure ?? session?.pausedReason ?? message)
+            message: session?.failure ?? session?.pausedReason ?? message,
+            receipts: receipts)
     }
 
     public mutating func handle(_ event: FlowEvent) -> [FlowEffect] {
@@ -341,6 +345,14 @@ public struct FlowSessionMachine: Sendable {
 
     private mutating func handle(_ command: FlowCommand, from owner: DictationOwner, now: Date) -> [FlowEffect] {
         heartbeat = now
+        if owner == .keyboard, command.kind != .ping, command.kind != .ack {
+            // Proof the command was read, published with whatever it did (each of these publishes).
+            receipts.append(FlowReceipt(command.kind, command.requestID ?? command.id))
+            if receipts.count > Self.maxReceipts {
+                receipts.removeFirst(receipts.count - Self.maxReceipts)
+            }
+        }
+
         switch command.kind {
         case .ping:
             return [.publish(.heartbeat)]
@@ -351,7 +363,7 @@ public struct FlowSessionMachine: Sendable {
             return [.switchLanguage(wanted), .publish(.state)]
 
         case .start:
-            guard let requestID = command.requestID else { return [] }
+            guard let requestID = command.requestID else { return [.publish(.state)] }
             if active?.progress.requestID == requestID {
                 // Sent again (the keyboard's retry): it's already recording.
                 return [.publish(.state)]
@@ -393,7 +405,7 @@ public struct FlowSessionMachine: Sendable {
             return effects
 
         case .stop:
-            guard let requestID = command.requestID else { return [] }
+            guard let requestID = command.requestID else { return [.publish(.state)] }
             // A keyboard can only stop its own dictations; the app can stop any.
             if let active, active.progress.requestID == requestID, owner == .app || active.owner == .keyboard {
                 if active.stopping {

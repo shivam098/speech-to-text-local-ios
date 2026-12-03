@@ -10,11 +10,13 @@ final class KeyboardFlowMachineTests: XCTestCase {
         _ phase: FlowPhase,
         heartbeat: TimeInterval = 0,
         dictation: DictationProgress? = nil,
-        result: DictationResult? = nil
+        result: DictationResult? = nil,
+        receipts: [FlowReceipt] = []
     ) -> FlowSnapshot {
         FlowSnapshot(
             sessionID: phase == .off ? nil : UUID(), phase: phase, heartbeat: at(heartbeat), language: .english,
-            modelLabel: "English", engineName: "Test", dictation: dictation, results: result.map { [$0] } ?? [])
+            modelLabel: "English", engineName: "Test", dictation: dictation, results: result.map { [$0] } ?? [],
+            receipts: receipts)
     }
 
     /// The commands sent (their ids are random).
@@ -314,9 +316,18 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(k.message, "Waiting for the app…")
         XCTAssertEqual(k.handle(.tick(now: at(6.5 + FlowTiming.appGoneGrace - 0.5))), [])
         XCTAssertEqual(k.state, .listening(requestID: id))
-        XCTAssertEqual(k.handle(.tick(now: at(6.5 + FlowTiming.appGoneGrace))), [])
+        let gaveUp = sent(k.handle(.tick(now: at(6.5 + FlowTiming.appGoneGrace))))
+        XCTAssertEqual(gaveUp.map(\.kind), [.stop], "stopped for when the app is back, so it doesn't record on")
+        XCTAssertEqual(gaveUp.first?.requestID, id)
         XCTAssertEqual(k.state, .noSession)
         XCTAssertEqual(k.message, "The app stopped. Start a session again.")
+
+        // Not sent again while the app is gone; sent again once it's back, until it shows it read it.
+        XCTAssertEqual(k.handle(.tick(now: at(30))), [])
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 40), now: at(40)))
+        XCTAssertEqual(sent(k.handle(.tick(now: at(40)))).map(\.kind), [.stop])
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 41, receipts: [FlowReceipt(.stop, id)]), now: at(41)))
+        XCTAssertEqual(k.handle(.tick(now: at(45))), [])
     }
 
     func testAnAppThatWasOnlyBusyKeepsTheDictationAndGetsTheStop() throws {
@@ -326,16 +337,19 @@ final class KeyboardFlowMachineTests: XCTestCase {
         _ = k.handle(.snapshot(snapshot(.listening, heartbeat: 1, dictation: progress), now: at(1)))
         XCTAssertEqual(sent(k.handle(.doneTapped(now: at(2)))).map(\.kind), [.stop])
 
-        // Quiet: the stop isn't dropped, it's sent again while the app is waited for.
-        XCTAssertEqual(sent(k.handle(.tick(now: at(7)))).map(\.kind), [.ping, .stop])
+        // Quiet: the stop isn't dropped (sending it again to an app that isn't reading would only pile up).
+        XCTAssertEqual(sent(k.handle(.tick(now: at(7)))).map(\.kind), [.ping])
         XCTAssertEqual(k.state, .finishing(requestID: id, since: at(2)))
-        XCTAssertEqual(k.handle(.tick(now: at(8))), [])
-        XCTAssertEqual(sent(k.handle(.tick(now: at(9)))).map(\.kind), [.stop])
+        XCTAssertEqual(k.handle(.tick(now: at(9))), [])
 
-        // Back: it took the stop.
-        _ = k.handle(.snapshot(snapshot(.transcribing, heartbeat: 10, dictation: progress), now: at(10)))
+        // Back, without having read it yet: sent again.
+        _ = k.handle(.snapshot(snapshot(.listening, heartbeat: 10, dictation: progress), now: at(10)))
         XCTAssertNil(k.message)
+        XCTAssertEqual(sent(k.handle(.tick(now: at(10)))).map(\.kind), [.stop])
+        // It took the stop.
+        _ = k.handle(.snapshot(snapshot(.transcribing, heartbeat: 11, dictation: progress), now: at(11)))
         XCTAssertEqual(k.handle(.tick(now: at(12))), [])
+        XCTAssertEqual(k.handle(.tick(now: at(12.5))), [])
         let result = DictationResult(
             requestID: id, outcome: .text, phrases: ["hi."], text: "Hi.", hostID: "doc", finishedAt: at(13))
         XCTAssertEqual(
@@ -365,8 +379,63 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(sent(k.handle(.cancelTapped(now: at(10)))).map(\.kind), [.cancel])
         _ = k.handle(.snapshot(snapshot(.listening, heartbeat: 12, dictation: progress), now: at(12)))
         XCTAssertEqual(sent(k.handle(.tick(now: at(12)))).map(\.kind), [.cancel])
+        // Neither a snapshot without it nor an unreadable one proves the app read the cancel.
         _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 13), now: at(13)))
-        XCTAssertEqual(k.handle(.tick(now: at(15))), [], "gone: no more cancels")
+        XCTAssertEqual(sent(k.handle(.tick(now: at(14)))).map(\.kind), [.cancel])
+        _ = k.handle(.snapshot(nil, now: at(15)))
+        XCTAssertEqual(k.handle(.tick(now: at(16))), [], "not sent to an app it can't see")
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 17, receipts: [FlowReceipt(.cancel, id)]), now: at(17)))
+        XCTAssertEqual(k.handle(.tick(now: at(20))), [], "read: no more cancels")
+    }
+
+    /// ✓ tapped before the app read the start: a snapshot older than the start (it doesn't show the dictation yet)
+    /// doesn't make it lost, and the stop is sent again until the app shows it acted on it.
+    func testAStopBeforeTheStartWasReadIsKeptUntilTheAppActsOnIt() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        XCTAssertEqual(sent(k.handle(.doneTapped(now: at(1.5)))).map(\.kind), [.stop])
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 1.8), now: at(1.8))), [])
+        XCTAssertNil(k.message, "not lost")
+        XCTAssertEqual(k.state, .finishing(requestID: id, since: at(1.5)))
+        XCTAssertEqual(sent(k.handle(.tick(now: at(3.5)))).map(\.kind), [.stop])
+
+        // The app read the start (and then the stop): the dictation is written.
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(3.6))
+        _ = k.handle(.snapshot(snapshot(.transcribing, heartbeat: 3.7, dictation: progress), now: at(3.7)))
+        XCTAssertEqual(k.handle(.tick(now: at(6))), [], "acted on: not sent again")
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 6.5), now: at(6.5))), [])
+        XCTAssertEqual(k.message, "That dictation was lost.", "the app read the start, then lost it")
+    }
+
+    /// ✓ tapped, and the app never reads the start: the stop becomes a cancel, kept until the app reads it.
+    func testAStartNeverReadIsCancelledEvenAfterDone() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        _ = k.handle(.doneTapped(now: at(1.5)))
+        _ = k.handle(.snapshot(snapshot(.ready, heartbeat: 3), now: at(3)))
+        let effects = k.handle(.tick(now: at(4)))
+        XCTAssertEqual(sent(effects).map(\.kind), [.cancel])
+        XCTAssertEqual(sent(effects).first?.requestID, id)
+        XCTAssertEqual(k.message, "The app didn't answer.")
+        XCTAssertEqual(k.state, .ready)
+        XCTAssertEqual(sent(k.handle(.tick(now: at(6)))).map(\.kind), [.cancel], "the stop was replaced")
+        let cancelled = DictationResult(requestID: id, outcome: .cancelled, finishedAt: at(6.5))
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 6.5, result: cancelled), now: at(6.5))), [])
+        XCTAssertEqual(k.handle(.tick(now: at(9))), [])
+    }
+
+    /// ✕ before the app read the start: kept until the app shows it read it, even past an old snapshot.
+    func testACancelBeforeTheStartWasReadIsKeptUntilTheAppReadsIt() throws {
+        var k = readyKeyboard()
+        let id = try startDictation(&k, at: 1)
+        XCTAssertEqual(sent(k.handle(.cancelTapped(now: at(1.2)))).map(\.kind), [.cancel])
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready, heartbeat: 1.5), now: at(1.5))), [])
+        XCTAssertEqual(sent(k.handle(.tick(now: at(3.2)))).map(\.kind), [.cancel])
+        XCTAssertEqual(sent(k.handle(.tick(now: at(5.2)))).first?.requestID, id)
+        let snap = snapshot(.ready, heartbeat: 6, receipts: [FlowReceipt(.start, id), FlowReceipt(.cancel, id)])
+        XCTAssertEqual(k.handle(.snapshot(snap, now: at(6))), [])
+        XCTAssertEqual(k.handle(.tick(now: at(9))), [])
+        XCTAssertNil(k.message)
     }
 
     func testAStartToAQuietAppIsCancelledForWhenItCatchesUp() throws {

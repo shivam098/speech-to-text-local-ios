@@ -189,6 +189,19 @@ public struct DictationResult: Codable, Equatable, Sendable {
     }
 }
 
+/// The app read a keyboard's start, stop, cancel or language change (`requestID`: the dictation's, or the language
+/// command's own id), whether or not it had anything to do: proof for the keyboard, which sends ✓ and ✕ again until it
+/// has it.
+public struct FlowReceipt: Codable, Equatable, Sendable {
+    public var kind: FlowCommand.Kind
+    public var requestID: UUID
+
+    public init(_ kind: FlowCommand.Kind, _ requestID: UUID) {
+        self.kind = kind
+        self.requestID = requestID
+    }
+}
+
 /// App → keyboard: the session's whole state, written atomically to `FlowPaths.snapshot`.
 public struct FlowSnapshot: Codable, Equatable, Sendable {
     public var sessionID: UUID?
@@ -208,6 +221,8 @@ public struct FlowSnapshot: Codable, Equatable, Sendable {
     public var results: [DictationResult]
     /// Something to show: "Loading English…", "Microphone permission is off".
     public var message: String?
+    /// The keyboards' latest commands the app read, oldest first (`FlowSessionMachine.maxReceipts`).
+    public var receipts: [FlowReceipt]
 
     public init(
         sessionID: UUID? = nil,
@@ -220,7 +235,8 @@ public struct FlowSnapshot: Codable, Equatable, Sendable {
         engineName: String = "",
         dictation: DictationProgress? = nil,
         results: [DictationResult] = [],
-        message: String? = nil
+        message: String? = nil,
+        receipts: [FlowReceipt] = []
     ) {
         self.sessionID = sessionID
         self.phase = phase
@@ -233,6 +249,7 @@ public struct FlowSnapshot: Codable, Equatable, Sendable {
         self.dictation = dictation
         self.results = results
         self.message = message
+        self.receipts = receipts
     }
 
     public func result(for requestID: UUID) -> DictationResult? {

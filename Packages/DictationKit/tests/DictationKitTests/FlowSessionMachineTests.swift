@@ -408,4 +408,28 @@ final class FlowSessionMachineTests: XCTestCase {
             other.handle(.command(.cancel(typed, at: at(2)), from: .app, now: at(2))),
             [.cancelRecording(requestID: typed), .publish(.result)], "the app can stop anything (End session, a call)")
     }
+
+    /// Every keyboard start, stop, cancel and language change read is receipted in the snapshot, acted on or not, so
+    /// the keyboard knows when to stop sending ✓ and ✕ again; the app's own commands, pings and acks aren't.
+    func testTheKeyboardsCommandsAreReceipted() {
+        var m = readyMachine()
+        let unknown = UUID()
+        XCTAssertEqual(m.handle(.command(.cancel(unknown, at: at(1)), from: .keyboard, now: at(1))), [.publish(.state)])
+        XCTAssertEqual(m.handle(.command(.stop(unknown, at: at(1)), from: .keyboard, now: at(1))), [.publish(.state)])
+        let language = FlowCommand.setLanguage(.hindiEnglish, at: at(2))
+        _ = m.handle(.command(language, from: .keyboard, now: at(2)))
+        _ = m.handle(.command(.ping(at: at(2)), from: .keyboard, now: at(2)))
+        _ = m.handle(.command(.ack(unknown, .inserted, at: at(2)), from: .keyboard, now: at(2)))
+        let pad = UUID()
+        _ = m.handle(.command(.start(pad, language: .english, hostID: nil, at: at(3)), from: .app, now: at(3)))
+        XCTAssertEqual(
+            m.snapshot.receipts,
+            [FlowReceipt(.cancel, unknown), FlowReceipt(.stop, unknown), FlowReceipt(.setLanguage, language.id)])
+
+        for _ in 0..<20 {
+            _ = m.handle(.command(.cancel(UUID(), at: at(4)), from: .keyboard, now: at(4)))
+        }
+
+        XCTAssertEqual(m.snapshot.receipts.count, 16, "only the latest")
+    }
 }
