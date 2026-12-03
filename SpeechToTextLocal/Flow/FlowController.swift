@@ -62,7 +62,9 @@ final class FlowController: ObservableObject {
 
     init(engine: SpeechEngine = SpeechEngines.make(), settingsStore: SettingsStore = .shared, paths: FlowPaths = .shared) {
         self.engine = engine
-        host = EngineHost(engine: engine)
+        host = EngineHost(engine: engine) {
+            await MainActor.run { UIApplication.shared.applicationState != .background }
+        }
         self.settingsStore = settingsStore
         history = HistoryStore(url: paths.history)
         mailbox = FlowMailbox(paths: paths)
@@ -174,6 +176,10 @@ final class FlowController: ObservableObject {
 
     func sceneBecameActive() {
         isAppActive = true
+        // The engine's first start sets up Metal, which iOS allows only on screen: at launch, and when the keyboard
+        // opens the app to start a session.
+        let host = self.host
+        Task { await host.warmUp() }
         reloadSettings()
         micPermission = AVAudioApplication.shared.recordPermission
         historyRevision += 1
