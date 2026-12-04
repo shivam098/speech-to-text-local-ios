@@ -154,6 +154,7 @@ targets:
     platform: iOS
     sources:
       - path: Tests
+      - path: SpeechToTextLocalKeyboard/KeyboardModel.swift
     dependencies:
       - target: SpeechToTextLocal
     settings:

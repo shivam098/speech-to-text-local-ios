@@ -41,7 +41,8 @@ every voice keyboard, the work is split:
   rest of their original two minutes without restarting the microphone. Tapping "Insert" checks the offer again
   (still there, not too old) before typing it.
 - **Field refused the words?** Automatic delivery and the Insert button check the field again after each edit:
-  the keyboard proxy can initially echo words that the field rejects. If any edit cannot be confirmed, the transcript
+  the keyboard proxy can initially echo words that the field rejects. Moving the caret before that check cannot
+  confirm the edit, even if the field already contains the same words. If any edit cannot be confirmed, the transcript
   stays on offer for the rest of its original window, even with History off.
   Check the field first (it may have accepted part of the text), then tap Insert where you want the full transcript.
   Reopening the keyboard or polling the app does not automatically type it again. Moving the cursor after confirmed

@@ -3,6 +3,16 @@ import SwiftUI
 import ThumbFreeCore
 import UIKit
 
+@MainActor
+protocol KeyboardHost: AnyObject {
+    var hostID: String? { get }
+    var textDocumentProxy: UITextDocumentProxy { get }
+    var hasFullAccess: Bool { get }
+    var needsInputModeSwitchKey: Bool { get }
+    func advanceToNextInputMode()
+    @discardableResult func openApp(_ url: URL) -> Bool
+}
+
 /// The keyboard's side of the flow session. It never records (iOS keeps the microphone from keyboards): the app does,
 /// in a flow session, and this sends it start and stop, shows the level and the words, and types the text. One per
 /// extension process, so a dictation survives the keyboard being closed and opened again.
@@ -32,11 +42,11 @@ final class KeyboardModel: ObservableObject {
     @Published private(set) var returnKeyTitle = "return"
 
     private var machine: KeyboardFlowMachine
-    private let mailbox = FlowMailbox(paths: .shared)
-    private let store = SettingsStore.shared
+    private let mailbox: FlowMailbox
+    private let store: SettingsStore
     private var observation: DarwinNotifier.Observation?
     private var poll: Timer?
-    private weak var controller: KeyboardViewController?
+    private weak var controller: KeyboardHost?
     /// The keyboard is on screen (between `attach` and `detach`): only then is anything typed.
     private var isAttached = false
     /// The keyboard's own dictation, typed as it's spoken: what was typed, and where.
@@ -62,12 +72,14 @@ final class KeyboardModel: ObservableObject {
     private var deleteTimer: Timer?
     private var deleteRepeats = 0
 
-    init() {
+    init(mailbox: FlowMailbox = FlowMailbox(paths: .shared), store: SettingsStore = .shared) {
+        self.mailbox = mailbox
+        self.store = store
         let now = Date()
         machine = KeyboardFlowMachine(now: now)
         state = machine.state
-        language = SettingsStore.shared.load().language
-        settledResults = SettingsStore.shared.handledResults()
+        language = store.load().language
+        settledResults = store.handledResults()
     }
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
@@ -82,7 +94,7 @@ final class KeyboardModel: ObservableObject {
 
     // MARK: The keyboard on screen
 
-    func attach(_ controller: KeyboardViewController) {
+    func attach(_ controller: KeyboardHost) {
         self.controller = controller
         isAttached = true
         refreshKeys()
@@ -113,7 +125,7 @@ final class KeyboardModel: ObservableObject {
         }
     }
 
-    func detach(_ controller: KeyboardViewController) {
+    func detach(_ controller: KeyboardHost) {
         guard self.controller === controller else { return }
         isAttached = false
         poll?.invalidate()
@@ -127,7 +139,7 @@ final class KeyboardModel: ObservableObject {
 
     /// iOS says the text or the selection changed: another text box, or the cursor moved or the text changed in this
     /// one. Not for the keyboard's own typing, which iOS doesn't report (and `editing` covers).
-    func textChanged(_ controller: KeyboardViewController) {
+    func textChanged(_ controller: KeyboardHost) {
         guard self.controller === controller else { return }
         refreshKeys()
         if !editing {

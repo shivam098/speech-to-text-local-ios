@@ -201,6 +201,28 @@ final class DictationTextTests: XCTestCase {
         XCTAssertFalse(live.insertionConfirmed, "one accepted chunk isn't the whole transcript")
     }
 
+    func testCaretMovementInvalidatesOnlyAnUnverifiedInsert() {
+        var first = TypedText(hostID: "doc", before: "Keep.", after: " Word.")
+        first.invalidate()
+        first.append(" Word.", before: "Keep. Word.", after: "")
+        XCTAssertFalse(first.insertionConfirmed, "the old suffix is not evidence that the refused write landed")
+        XCTAssertFalse(
+            typed(" Word.", before: "Keep.", after: " Word.", nowBefore: "Keep. Word.", nowAfter: "").insertionConfirmed,
+            "an ambiguous old suffix proves nothing even if the notification hasn't arrived")
+        let accepted = typed(" Word.", before: "Keep.", after: " Word.")
+        XCTAssertTrue(accepted.insertionConfirmed, "the original suffix is still after the caret")
+        XCTAssertEqual(accepted.deleteCount(hostID: "doc", before: "Keep. Word.", after: " Word."), 6)
+
+        var live = typed("Keep.", before: "", after: " Word.")
+        live.invalidate()
+        XCTAssertTrue(live.insertionConfirmed, "moving after verification must not revoke delivery")
+        live.check(hostID: "doc", before: "Keep.", after: "")
+        live.invalidate()
+        live.append(" Word.", before: "Keep. Word.", after: "")
+        XCTAssertFalse(live.insertionConfirmed, "a confirmed earlier chunk cannot confirm the outstanding one")
+        XCTAssertNil(live.deleteCount(hostID: "doc", before: "Keep. Word.", after: ""))
+    }
+
     func testDeleteRepeatsFasterTheLongerItIsHeld() {
         XCTAssertGreaterThan(KeyRepeat.initialDelay, KeyRepeat.interval(afterRepeats: 1))
         XCTAssertGreaterThan(KeyRepeat.interval(afterRepeats: 1), KeyRepeat.interval(afterRepeats: 15))
