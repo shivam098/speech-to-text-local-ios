@@ -97,6 +97,8 @@ final class FlowController: ObservableObject {
     private var clipboardTask: Task<DictationResult, Never>?
     /// Dictations stopped whose last words are still on their way from the microphone.
     private var collectingFinalAudio: Set<UUID> = []
+    /// Waiting for `collectingFinalAudio` to be empty.
+    private var finalAudioWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var isAppActive = true
     /// How long after losing the microphone it's tried again.
     var inputRetryDelay: TimeInterval = 1
@@ -113,8 +115,12 @@ final class FlowController: ObservableObject {
     /// The session a Live Activity was last started for: one dismissed by the user is shown again only by the control
     /// or with the app on screen (iOS refuses other starts from the background).
     private var liveActivitySession: UUID?
+    /// The control's start attempt: its microphone turns on only while the Live Activity shows.
+    private var controlAttempt: Int?
 
     static let micOffMessage = "Microphone access is off. Turn it on in Settings › Speech To Text Local."
+    static let noLiveActivityMessage =
+        "The session's Live Activity isn't on screen, so the microphone stayed off. Try the control again."
 
     init(
         engine: SpeechEngine = SpeechEngines.make(),
@@ -199,6 +205,11 @@ final class FlowController: ObservableObject {
 
     func startSession() {
         reloadSettings()
+        openSession()
+    }
+
+    /// Starts the session with the settings as already read.
+    private func openSession() {
         lastEnd = nil
         send(.startSession(now: Date()))
     }
@@ -219,8 +230,9 @@ final class FlowController: ObservableObject {
     /// The "Dictation session" control (Control Center, the Lock Screen, the Action button), with the app perhaps in
     /// the background: shows the Live Activity first (iOS stops an audio-recording intent that records without one,
     /// and lets the app start one from the background only now), then starts the session and waits as
-    /// `startSessionAndWait` does. Without the Live Activity it doesn't turn the microphone on, and if it was on, the
-    /// session ends. `canPrompt`: the app is on screen to ask for the microphone permission.
+    /// `startSessionAndWait` does. The microphone turns on only while that Live Activity shows; without it, it stays
+    /// off (and if it was on, the session ends). `canPrompt`: the app is on screen to ask for the microphone
+    /// permission.
     func startSessionFromControl(canPrompt: Bool, timeout: TimeInterval = 30) async -> ControlStartOutcome {
         if AudioPipeline.testAudioURL == nil {
             micPermission = AVAudioApplication.shared.recordPermission
@@ -234,6 +246,9 @@ final class FlowController: ObservableObject {
             }
         }
 
+        // Settings changed meanwhile (the keyboard's language) are read before the Live Activity is: read after it,
+        // with no session yet, the change would end it.
+        reloadSettings()
         if !liveActivity.isShowing {
             let now = currentStatus(Date())
             let shown = now.isOn ? now : DictationStatus(
@@ -241,12 +256,17 @@ final class FlowController: ObservableObject {
                 language: now.language, modelLabel: now.modelLabel, updatedAt: now.updatedAt)
             if let failure = startLiveActivity(shown) {
                 guard audio.isRunning else { return .failed(failure) }
-                await turnMicOffWithoutLiveActivity()
-                return .failed("\(failure) The session was ended, so the microphone is off.")
+                let ended = hasSession ? "The session was ended" : "The dictation in the app was stopped"
+                let off = await turnMicOffWithoutLiveActivity()
+                return .failed(off == .micStillOn
+                    ? "\(failure) The microphone is still on."
+                    : "\(failure) \(ended), so the microphone is off.")
             }
         }
 
-        startSession()
+        openSession()
+        // `prepareSession` runs after this (it's a task), so it sees the attempt as the control's.
+        controlAttempt = machine.session?.preparing
         liveActivitySession = machine.session?.id ?? liveActivitySession
         switch await waitUntilStarted(since: machine.attempts, timeout: timeout) {
         case .ready: return .ready
@@ -256,35 +276,42 @@ final class FlowController: ObservableObject {
     }
 
     /// The control turned off, or the Live Activity's End: ends the session as "End dictation session" does. If the
-    /// microphone stays on (for the dictation pad), so does a Live Activity (iOS stops the app otherwise).
+    /// microphone stays on (for the dictation pad), so does a Live Activity (iOS stops the app otherwise); if none can
+    /// be shown, the pad's dictation is stopped (and written) so the microphone goes off, and that's what's reported.
     @discardableResult
     func endSessionFromControl() async -> SessionEndOutcome {
         let outcome = await endSessionAndWait()
-        if audio.isRunning, !liveActivity.isShowing, startLiveActivity(currentStatus(Date())) != nil {
-            await turnMicOffWithoutLiveActivity()
+        guard audio.isRunning, !liveActivity.isShowing, startLiveActivity(currentStatus(Date())) != nil else {
+            return outcome
         }
 
-        return outcome
+        let off = await turnMicOffWithoutLiveActivity()
+        return off == .ended && outcome == .noSession ? .noSession : off
     }
 
-    /// No Live Activity can be shown with the microphone on: the session and the app's dictation end, and the
-    /// microphone goes off.
-    private func turnMicOffWithoutLiveActivity() async {
+    /// No Live Activity can be shown with the microphone on: the session ends, and the app's dictation is stopped as
+    /// its Stop does, not cancelled: what it recorded is still written and kept. Once its audio is in, the microphone
+    /// goes off. Says how that left things, as checked.
+    private func turnMicOffWithoutLiveActivity() async -> SessionEndOutcome {
         if hasSession {
             _ = await endSessionAndWait()
         }
 
-        cancelAppDictation()
-        let deadline = Date().addingTimeInterval(2)
-        while audio.isRunning, Date() < deadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-
+        stopAppDictation()
+        await finalAudioIsIn()
+        stopAudioIfUnneeded()
         if audio.isRunning {
-            audio.stop()
+            return .micStillOn
         }
 
-        syncAudioState()
+        return isEnding ? .writingLastDictation : .ended
+    }
+
+    /// Returns once no stopped dictation's last words are still on their way (`finishRecording` turns the microphone
+    /// off then, if nothing else needs it).
+    private func finalAudioIsIn() async {
+        guard !collectingFinalAudio.isEmpty else { return }
+        await withCheckedContinuation { finalAudioWaiters.append($0) }
     }
 
     private func waitUntilStarted(since attempt: Int, timeout: TimeInterval) async -> SessionStartOutcome {
@@ -558,6 +585,7 @@ final class FlowController: ObservableObject {
             apply(effect)
         }
 
+        followPreferredLanguage()
         syncAudioState()
         return effects
     }
@@ -721,6 +749,12 @@ final class FlowController: ObservableObject {
         }
 
         guard machine.session?.preparing == attempt else { return }
+        if attempt == controlAttempt, !liveActivity.isShowing {
+            // The control's audio-recording intent must not record without its Live Activity (iOS stops the app).
+            send(.sessionFailed(attempt: attempt, message: Self.noLiveActivityMessage, now: Date()))
+            return
+        }
+
         do {
             try audio.start()
         } catch {
@@ -844,10 +878,9 @@ final class FlowController: ObservableObject {
             // The last words are still on their way from the microphone.
             try? await Task.sleep(nanoseconds: 150_000_000)
             self?.audio.tap.detach(recorder.buffer)
-            self?.collectingFinalAudio.remove(requestID)
             // With the session ending (or a dictation in the app), the microphone goes off now, before the text is
             // written.
-            self?.stopAudioIfUnneeded()
+            self?.finalAudioCollected(requestID)
             let outcome = await recorder.finish()
             guard let self else { return }
             if self.recorder === recorder {
@@ -865,7 +898,6 @@ final class FlowController: ObservableObject {
     }
 
     private func cancelRecording(_ requestID: UUID) {
-        collectingFinalAudio.remove(requestID)
         if let recorder, recorder.config.requestID == requestID {
             audio.tap.detach(recorder.buffer)
             self.recorder = nil
@@ -879,19 +911,35 @@ final class FlowController: ObservableObject {
                 requestID: requestID, outcome: .cancelled, finishedAt: Date()))
         }
 
-        stopAudioIfUnneeded()
+        finalAudioCollected(requestID)
     }
 
-    private func languageSwitched(_ language: SpeechLanguage) {
-        if settings.language != language {
-            let old = settings
-            settings.language = language
-            settingsStore.save(settings, changedFrom: old)
+    /// No more audio is wanted for this dictation: the microphone goes off if nothing else needs it, and whoever
+    /// waited for the last dictation's audio to be in is told once none is still on its way.
+    private func finalAudioCollected(_ requestID: UUID) {
+        collectingFinalAudio.remove(requestID)
+        stopAudioIfUnneeded()
+        guard collectingFinalAudio.isEmpty, !finalAudioWaiters.isEmpty else { return }
+        let waiting = finalAudioWaiters
+        finalAudioWaiters = []
+        for waiter in waiting {
+            waiter.resume()
         }
+    }
 
+    /// Only the session's language changes here; the preferred language is saved where it's chosen (the app's
+    /// settings, the keyboard's language key). A keyboard's Start in another language (an old one, sent before the
+    /// choice changed) is that dictation's only: `send` brings the session back to the preferred language after it.
+    private func languageSwitched(_ language: SpeechLanguage) {
         if machine.session != nil && machine.active == nil {
             preloadModel()
         }
+    }
+
+    /// With no dictation on, the session is in the preferred language.
+    private func followPreferredLanguage() {
+        guard machine.active == nil, machine.language != settings.language else { return }
+        send(.command(.setLanguage(settings.language), from: .app, now: Date()))
     }
 
     private func settingsChanged(from old: FlowSettings) {

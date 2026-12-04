@@ -1007,14 +1007,167 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertFalse(live.isShowing)
         XCTAssertEqual(live.ended.last?.display, .off)
     }
+
+    /// The keyboard's language changed with no session on (saved, not yet read by the app), then the control from the
+    /// background: the Live Activity it asked for, in that language, is the one on screen as the microphone opens.
+    @MainActor
+    func testTheControlReadsAPendingLanguageBeforeItsLiveActivity() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let live = FakeLiveActivity()
+        live.allowedStarts = 1
+        let flow = makeFlow(liveActivity: live)
+        live.micActive = { [weak flow] in flow?.micActive ?? false }
+        flow.sceneEnteredBackground()
+        XCTAssertNil(store.keyboardLanguage(with: flow.state, togglingFrom: .english).command)
+        XCTAssertEqual(flow.settings.language, .english)
+
+        let started = await flow.startSessionFromControl(canPrompt: false, timeout: 5)
+        XCTAssertEqual(started, .ready)
+        XCTAssertTrue(flow.micActive)
+        XCTAssertTrue(live.isShowing, "the microphone is on without its Live Activity")
+        XCTAssertEqual(live.starts.count, 1)
+        XCTAssertEqual(live.refused, 0)
+        XCTAssertTrue(live.ended.isEmpty, "the Live Activity asked for was ended before the microphone opened")
+        XCTAssertEqual(live.starts.first?.micActive, false)
+        XCTAssertEqual(live.starts.first?.status.language, .hindiEnglish)
+        XCTAssertEqual(live.shown?.language, .hindiEnglish)
+        XCTAssertEqual(flow.state.language, .hindiEnglish)
+
+        let ended = await flow.endSessionFromControl()
+        XCTAssertEqual(ended, .ended)
+        XCTAssertFalse(live.isShowing)
+    }
+
+    /// The control's Live Activity gone before the microphone opened (and iOS refusing another from the background):
+    /// the microphone stays off and the control says so; it never reports the session on.
+    @MainActor
+    func testTheControlLeavesTheMicrophoneOffIfItsLiveActivityIsGoneBeforeItOpens() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let live = FakeLiveActivity()
+        live.allowedStarts = 1
+        live.dismissOnNextUpdate = true
+        let flow = makeFlow(liveActivity: live)
+        live.micActive = { [weak flow] in flow?.micActive ?? false }
+        flow.sceneEnteredBackground()
+
+        let started = await flow.startSessionFromControl(canPrompt: false, timeout: 5)
+        XCTAssertEqual(started, .failed(FlowController.noLiveActivityMessage))
+        XCTAssertEqual(live.starts.count, 1)
+        XCTAssertFalse(live.isShowing)
+        XCTAssertFalse(flow.micActive)
+        XCTAssertFalse(flow.hasSession)
+        XCTAssertEqual(DictationStatus.load(from: FlowPaths(root: root))?.display, .off)
+
+        // On screen, the app's own Start needs no Live Activity.
+        flow.sceneBecameActive()
+        let again = await flow.startSessionAndWait(timeout: 5)
+        XCTAssertEqual(again, .ready)
+        XCTAssertTrue(flow.micActive)
+        flow.endSession()
+    }
+
+    /// The control turned off with no Live Activity possible while the pad dictates: the pad's dictation is stopped as
+    /// its Stop does (written, kept) so the microphone goes off, and that's what's reported. Cancel still discards.
+    @MainActor
+    func testTurningTheControlOffWithoutALiveActivityKeepsWhatThePadRecorded() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let live = FakeLiveActivity()
+        live.failure = "Live Activities are off."
+        let flow = makeFlow(liveActivity: live)
+        let started = await flow.startSessionAndWait(timeout: 5)
+        XCTAssertEqual(started, .ready)
+        let pad = Task { await flow.dictateInApp(source: HistoryStore.sourcePad, autoStop: false) }
+        try await wait("the pad's dictation") { flow.appDictation != nil }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+
+        let ended = await flow.endSessionFromControl()
+        XCTAssertEqual(ended, .ended)
+        XCTAssertFalse(flow.micActive)
+        XCTAssertFalse(flow.hasSession)
+        let result = await pad.value
+        XCTAssertEqual(result.outcome, .text)
+        XCTAssertEqual(result.text, "Testing the flow.")
+        XCTAssertEqual(flow.history.load().map(\.text), ["Testing the flow."])
+        XCTAssertNil(flow.appDictation)
+
+        let cancelled = Task { await flow.dictateInApp(source: HistoryStore.sourcePad, autoStop: false) }
+        try await wait("the pad's dictation") { flow.appDictation != nil }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        flow.cancelAppDictation()
+        let discarded = await cancelled.value
+        XCTAssertEqual(discarded.outcome, .cancelled)
+        try await wait("the microphone off") { !flow.micActive }
+        XCTAssertEqual(flow.history.load().map(\.text), ["Testing the flow."])
+    }
+
+    /// A keyboard's Start in English read late (it had timed out and been cancelled) and the language chosen after it:
+    /// the Start's language is its dictation's only, never the saved choice, before or after that choice is read.
+    @MainActor
+    func testALateStartDoesNotReplaceTheLanguageChosenAfterIt() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let flow = makeFlow()
+        let started = await flow.startSessionAndWait(timeout: 5)
+        XCTAssertEqual(started, .ready)
+        XCTAssertEqual(flow.state.language, .english)
+
+        let late = UUID()
+        try flow.mailbox.send(.start(late, language: .english, hostID: "notes"))
+        try flow.mailbox.send(.cancel(late))
+        let choice = try XCTUnwrap(store.keyboardLanguage(with: flow.state, togglingFrom: .english).command)
+        try flow.mailbox.send(choice)
+        flow.drainInbox()
+        XCTAssertTrue(flow.state.receipts.contains(.init(.setLanguage, choice.id)))
+        XCTAssertEqual(store.load().language, .hindiEnglish)
+        XCTAssertEqual(flow.settings.language, .hindiEnglish)
+        XCTAssertEqual(flow.state.language, .hindiEnglish)
+        let acknowledged = store.keyboardLanguage(with: flow.state)
+        XCTAssertNil(acknowledged.command)
+        XCTAssertEqual(acknowledged.language, .hindiEnglish)
+
+        // Read after the choice: English for that dictation only, then the session is back in the saved language.
+        let later = UUID()
+        try flow.mailbox.send(.start(later, language: .english, hostID: "notes"))
+        flow.drainInbox()
+        XCTAssertEqual(flow.state.dictation?.requestID, later)
+        XCTAssertEqual(flow.state.language, .english)
+        try flow.mailbox.send(.cancel(later))
+        flow.drainInbox()
+        XCTAssertNil(flow.state.dictation)
+        XCTAssertEqual(flow.state.language, .hindiEnglish)
+        XCTAssertEqual(store.load().language, .hindiEnglish)
+
+        // A Start in the saved language, and the app's own choice, as before.
+        let current = UUID()
+        try flow.mailbox.send(.start(current, language: .hindiEnglish, hostID: "notes"))
+        try flow.mailbox.send(.cancel(current))
+        flow.drainInbox()
+        XCTAssertEqual(flow.state.language, .hindiEnglish)
+        flow.updateSettings { $0.language = .english }
+        XCTAssertEqual(flow.state.language, .english)
+        XCTAssertEqual(store.load().language, .english)
+        flow.endSession()
+    }
 }
 
 /// The Live Activity, as shown, without ActivityKit: what each start showed, with the microphone then.
 @MainActor
 final class FakeLiveActivity: LiveActivityPresenting {
     var failure: String?
+    /// After this many, starts are refused (as iOS refuses one from the background).
+    var allowedStarts: Int?
+    /// The next update finds it gone (the user dismissed it, or iOS ended it).
+    var dismissOnNextUpdate = false
     var micActive: () -> Bool = { false }
     private(set) var starts: [(status: DictationStatus, micActive: Bool)] = []
+    private(set) var refused = 0
     private(set) var shown: DictationStatus?
     private(set) var ended: [DictationStatus] = []
 
@@ -1025,14 +1178,24 @@ final class FakeLiveActivity: LiveActivityPresenting {
             throw LiveActivityError(errorDescription: failure)
         }
 
+        if let allowedStarts, starts.count >= allowedStarts {
+            refused += 1
+            throw LiveActivityError(errorDescription: "A Live Activity can't be started from the background.")
+        }
+
         starts.append((status, micActive()))
         shown = status
     }
 
     func update(_ status: DictationStatus, staleDate: Date?) {
-        if shown != nil {
-            shown = status
+        guard shown != nil else { return }
+        if dismissOnNextUpdate {
+            dismissOnNextUpdate = false
+            shown = nil
+            return
         }
+
+        shown = status
     }
 
     func end(_ status: DictationStatus) {

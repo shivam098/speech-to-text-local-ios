@@ -63,7 +63,9 @@ Everything goes through the App Group `group.com.speechtotextlocal.app`:
   the keyboard is saved immediately. If the heartbeat is stale or unreadable, the key keeps that choice and sends
   it when a live session answers. The saved choice and any in-flight command survive keyboard process replacement.
   An off-session ping can't undo it; Start reloads the current settings. A command that expires after 10 s is
-  reissued to a live session. Once the app receipts it, the key follows the session's language again.
+  reissued to a live session. Once the app receipts it, the key follows the session's language again. A Start's
+  language is that dictation's only: a late Start in an older language never replaces the saved choice, and the
+  session is back in it once that dictation is over.
 - App → keyboard: `Flow/snapshot.json`, written atomically (session, phase, request ID and owner, level, time,
   phrases, preview, the keyboard's results by request ID, heartbeat), and Darwin notifications (state, level, partial,
   result, heartbeat). The keyboard also rereads it every 0.5 s while it's shown.
@@ -140,10 +142,13 @@ stand-in (`Tests/StubSpeechEngine.swift`).
   on turns the microphone on without opening the app, off ends the session. It shows what the app last checked, not
   what was tapped: "Mic on" only while the session is on *and* the microphone is, "Paused" while a call or Siri has
   it, and off once the app stopped renewing its status for 10 s (killed or suspended). It's an audio-recording
-  intent, so iOS requires a Live Activity while it records: the app shows the Live Activity *before* it turns the
-  microphone on, and if it can't (Live Activities turned off for the app), it doesn't start, or, if the microphone
-  was already on, it ends the session, and says why. The first time, with the microphone permission not yet asked,
-  the control opens the app to ask (iOS 26+; on iOS 18 open the app once first).
+  intent, so iOS requires a Live Activity while it records: the app reads the settings, then shows the Live Activity
+  *before* it turns the microphone on, and turns it on only while that Live Activity is still on screen. If it can't
+  (Live Activities turned off for the app, or the Live Activity gone before the microphone opened), it doesn't
+  start, or, if the microphone was already on, it ends the session, and says why. Off with no Live Activity possible
+  while the dictation pad records stops the pad's dictation as its Stop does (written and kept, not discarded), so
+  the microphone goes off. The first time, with the microphone permission not yet asked, the control opens the app to
+  ask (iOS 26+; on iOS 18 open the app once first).
 - **The Live Activity** (Lock Screen and Dynamic Island) is on while a session is: the microphone as it is (Mic on,
   Listening, Writing, Paused, Ending), how long, and **End**. It updates when that changes, and stays until the
   microphone is off (it only goes when the session has ended and no dictation in the app still records). If the app
