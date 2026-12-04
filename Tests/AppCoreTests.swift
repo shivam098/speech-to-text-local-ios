@@ -1128,21 +1128,26 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(store.load().language, .hindiEnglish)
         XCTAssertEqual(flow.settings.language, .hindiEnglish)
         XCTAssertEqual(flow.state.language, .hindiEnglish)
-        let acknowledged = store.keyboardLanguage(with: flow.state)
-        XCTAssertNil(acknowledged.command)
-        XCTAssertEqual(acknowledged.language, .hindiEnglish)
-
-        // Read after the choice: English for that dictation only, then the session is back in the saved language.
+        // The keyboard hasn't read its receipt yet. Its first read comes during a different English dictation.
         let later = UUID()
         try flow.mailbox.send(.start(later, language: .english, hostID: "notes"))
         flow.drainInbox()
-        XCTAssertEqual(flow.state.dictation?.requestID, later)
-        XCTAssertEqual(flow.state.language, .english)
+        let listening = try XCTUnwrap(flow.mailbox.readSnapshot())
+        XCTAssertEqual(listening.dictation?.requestID, later)
+        XCTAssertTrue(listening.receipts.contains(.init(.setLanguage, choice.id)))
+        let acknowledged = store.keyboardLanguage(with: listening)
+        XCTAssertNil(acknowledged.command)
+        XCTAssertEqual(acknowledged.language, .english, "show the active dictation's language")
+        XCTAssertEqual(store.load().language, .hindiEnglish, "reading a receipt isn't a preference edit")
+
         try flow.mailbox.send(.cancel(later))
         flow.drainInbox()
+        flow.reloadSettings()
         XCTAssertNil(flow.state.dictation)
+        XCTAssertEqual(flow.settings.language, .hindiEnglish)
         XCTAssertEqual(flow.state.language, .hindiEnglish)
         XCTAssertEqual(store.load().language, .hindiEnglish)
+        XCTAssertEqual(store.keyboardLanguage(with: flow.state).language, .hindiEnglish)
 
         // A Start in the saved language, and the app's own choice, as before.
         let current = UUID()

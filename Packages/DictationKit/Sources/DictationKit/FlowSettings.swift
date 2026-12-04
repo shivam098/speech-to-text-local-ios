@@ -227,10 +227,10 @@ public final class SettingsStore: @unchecked Sendable {
         if state.hasPendingChoice, state != previous, let data = try? JSONEncoder().encode(state) {
             defaults.set(data, forKey: Self.keyboardLanguageChangeKey)
         }
-        if displayed != nil || (previous.hasPendingChoice && !state.hasPendingChoice) {
+        if displayed != nil {
             defaults.set(state.language.rawValue, forKey: Key.language.rawValue)
-        }
-        if previous.hasPendingChoice && !state.hasPendingChoice {
+        } else if previous.hasPendingChoice && !state.hasPendingChoice {
+            // The tap already saved the preference. The snapshot carrying its receipt may describe another dictation.
             defaults.removeObject(forKey: Self.keyboardLanguageChangeKey)
         }
         return (state.language, command)

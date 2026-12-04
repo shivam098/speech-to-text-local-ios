@@ -64,9 +64,9 @@ Everything goes through the App Group `group.com.speechtotextlocal.app`:
   the keyboard is saved immediately. If the heartbeat is stale or unreadable, the key keeps that choice and sends
   it when a live session answers. The saved choice and any in-flight command survive keyboard process replacement.
   An off-session ping can't undo it; Start reloads the current settings. A command that expires after 10 s is
-  reissued to a live session. Once the app receipts it, the key follows the session's language again. A Start's
-  language is that dictation's only: a late Start in an older language never replaces the saved choice, and the
-  session is back in it once that dictation is over.
+  reissued to a live session. Reading the matching receipt clears the pending command, not the saved choice. The
+  key then shows the session's language: if another dictation is running in English, it can show English while
+  HI+EN stays saved. When that dictation ends, the session returns to the saved language.
 - App → keyboard: `Flow/snapshot.json`, written atomically (session, phase, request ID and owner, level, time,
   phrases, preview, the keyboard's results by request ID, heartbeat), and Darwin notifications (state, level, partial,
   result, heartbeat). The keyboard also rereads it every 0.5 s while it's shown.

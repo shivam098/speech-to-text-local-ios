@@ -361,9 +361,35 @@ final class SettingsStoreTests: XCTestCase {
         var ack = live
         ack.language = .hindiEnglish
         ack.receipts = [.init(.setLanguage, command.id)]
-        XCTAssertNil(keyboard().keyboardLanguage(with: ack, now: now).command)
+        let acknowledged = keyboard().keyboardLanguage(with: ack, now: now)
+        XCTAssertNil(acknowledged.command)
+        XCTAssertEqual(acknowledged.language, .hindiEnglish)
+        XCTAssertEqual(keyboard().load().language, .hindiEnglish)
         XCTAssertEqual(keyboard().keyboardLanguage(with: live, now: now).language, .english,
                        "after a receipt, ordinary session changes are followed")
+    }
+
+    func testOlderReceiptCannotSettleANewerChoiceOrMakeTheSessionLanguageAPreference() throws {
+        let now = Date()
+        func keyboard() -> SettingsStore { SettingsStore(defaults: UserDefaults(suiteName: suite)!) }
+        var snapshot = FlowSnapshot(phase: .ready, heartbeat: now, language: .english)
+        let first = try XCTUnwrap(keyboard().keyboardLanguage(with: snapshot, togglingFrom: .english, now: now).command)
+        let newer = try XCTUnwrap(keyboard().keyboardLanguage(with: snapshot, togglingFrom: .hindiEnglish, now: now).command)
+
+        snapshot.language = .hindiEnglish
+        snapshot.receipts = [.init(.setLanguage, first.id)]
+        let stillPending = keyboard().keyboardLanguage(with: snapshot, now: now)
+        XCTAssertNil(stillPending.command)
+        XCTAssertEqual(stillPending.language, .english, "an older receipt must not release the newer choice")
+        XCTAssertEqual(keyboard().load().language, .english)
+
+        snapshot.receipts.append(.init(.setLanguage, newer.id))
+        snapshot.phase = .listening
+        snapshot.dictation = DictationProgress(requestID: UUID(), hostID: "notes", language: .hindiEnglish, startedAt: now)
+        let settled = keyboard().keyboardLanguage(with: snapshot, now: now)
+        XCTAssertNil(settled.command)
+        XCTAssertEqual(settled.language, .hindiEnglish, "the current session is followed once the newer command is read")
+        XCTAssertEqual(keyboard().load().language, .english, "only the explicit preference survives a reload")
     }
 
     /// A keyboard result typed or dismissed isn't offered again, also not by a keyboard process started later; one only
