@@ -105,11 +105,14 @@ final class SampleTap: @unchecked Sendable {
 enum AudioInputError: LocalizedError {
     case noInput
     case unreadable(String)
+    /// The input may not open now (`AudioPipeline.inputBlocked` says why).
+    case notAllowed(String)
 
     var errorDescription: String? {
         switch self {
         case .noInput: return "No microphone is available."
         case .unreadable(let name): return "Couldn't read the test audio \(name)."
+        case .notAllowed(let reason): return reason
         }
     }
 }
@@ -133,6 +136,8 @@ final class MicrophoneSource: AudioSource {
     private var tap: SampleTap?
     private var observer: NSObjectProtocol?
     var onInputLost: ((String) -> Void)?
+    /// Why the microphone may not open again after a route change, if it may not (it's then lost).
+    var restartBlocked: () -> String? = { nil }
     private static let format = AVAudioFormat(
         commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
 
@@ -147,6 +152,14 @@ final class MicrophoneSource: AudioSource {
             ) { [weak self] note in
                 guard let self, (note.object as? AVAudioEngine) === self.engine, self.tap != nil else { return }
                 Log.audio.info("audio route changed: restarting the microphone")
+                if let reason = self.restartBlocked() {
+                    Log.audio.error("the microphone may not restart: \(reason, privacy: .public)")
+                    self.engine.inputNode.removeTap(onBus: 0)
+                    self.engine.stop()
+                    self.onInputLost?(reason)
+                    return
+                }
+
                 do {
                     try self.startEngine()
                 } catch {
@@ -341,6 +354,9 @@ final class AudioPipeline {
     let tap = SampleTap()
     private(set) var source: AudioSource?
     var onInterruption: ((Interruption) -> Void)?
+    /// Asked each time the input would open (`start`, `restart`, the microphone after a route change): why it may not
+    /// now, if it may not.
+    var inputBlocked: () -> String? = { nil }
     private var observers: [NSObjectProtocol] = []
 
     var isRunning: Bool { source?.isRunning == true }
@@ -391,6 +407,10 @@ final class AudioPipeline {
         // One that stopped on its own (an interruption, a lost input) is replaced.
         source?.stop()
         source = nil
+        if let reason = inputBlocked() {
+            throw AudioInputError.notAllowed(reason)
+        }
+
         let session = AVAudioSession.sharedInstance()
         #if DEBUG
         if let url = Self.testAudioURL {
@@ -410,6 +430,9 @@ final class AudioPipeline {
         let mic = MicrophoneSource()
         mic.onInputLost = { [weak self] reason in
             MainActor.assumeIsolated { self?.onInterruption?(.inputLost(reason)) }
+        }
+        mic.restartBlocked = { [weak self] in
+            MainActor.assumeIsolated { self?.inputBlocked() }
         }
 
         try mic.start(into: tap)

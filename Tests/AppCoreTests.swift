@@ -1055,7 +1055,7 @@ final class FlowControllerTests: XCTestCase {
         flow.sceneEnteredBackground()
 
         let started = await flow.startSessionFromControl(canPrompt: false, timeout: 5)
-        XCTAssertEqual(started, .failed(FlowController.noLiveActivityMessage))
+        XCTAssertEqual(started, .failed("\(FlowController.noLiveActivityMessage) The microphone stayed off."))
         XCTAssertEqual(live.starts.count, 1)
         XCTAssertFalse(live.isShowing)
         XCTAssertFalse(flow.micActive)
@@ -1155,6 +1155,153 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(store.load().language, .english)
         flow.endSession()
     }
+
+    /// The pad dictating, then the control: its Live Activity shown, then gone before the session's microphone opens
+    /// (and iOS refusing another). The microphone is the pad's, already on: the pad's dictation is stopped as its Stop
+    /// does (written, kept), and the control says the microphone is off because it is.
+    @MainActor
+    func testTheControlKeepsThePadsDictationIfItsLiveActivityIsGoneBeforeTheSessionOpens() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let live = FakeLiveActivity()
+        live.allowedStarts = 1
+        live.dismissOnNextUpdate = true
+        let flow = makeFlow(liveActivity: live)
+        live.micActive = { [weak flow] in flow?.micActive ?? false }
+        let pad = Task { await flow.dictateInApp(source: HistoryStore.sourcePad, autoStop: false) }
+        try await wait("the pad's dictation") { flow.appDictation != nil }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        XCTAssertTrue(flow.micActive)
+
+        let started = await flow.startSessionFromControl(canPrompt: true, timeout: 5)
+        XCTAssertEqual(started, .failed(
+            "\(FlowController.noLiveActivityMessage) The dictation in the app was stopped and kept, so the microphone is off."))
+        XCTAssertEqual(live.starts.count, 1)
+        XCTAssertGreaterThan(live.refused, 0, "the Live Activity wasn't asked for again before the session's microphone")
+        XCTAssertFalse(live.isShowing)
+        XCTAssertFalse(flow.micActive)
+        XCTAssertFalse(flow.hasSession)
+        if flow.micActive {
+            // Failed above: the pad's still recording (it would never finish on its own).
+            flow.stopAppDictation()
+        }
+
+        let result = await pad.value
+        XCTAssertEqual(result.outcome, .text)
+        XCTAssertEqual(result.text, "Testing the flow.")
+        XCTAssertEqual(flow.history.load().map(\.text), ["Testing the flow."])
+        XCTAssertNil(flow.appDictation)
+        XCTAssertEqual(DictationStatus.load(from: FlowPaths(root: root))?.display, .off)
+    }
+
+    /// The control's session in the background, a call, and its Live Activity dismissed meanwhile (iOS refusing
+    /// another from the background): when the call ends, or after a lost input, the microphone isn't turned back on
+    /// without it; the session ends and says why.
+    @MainActor
+    func testTheControlsSessionDoesNotTurnTheMicrophoneBackOnWithoutItsLiveActivity() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let live = FakeLiveActivity()
+        live.allowedStarts = 1
+        let flow = makeFlow(liveActivity: live)
+        live.micActive = { [weak flow] in flow?.micActive ?? false }
+        let paths = FlowPaths(root: root)
+        flow.sceneEnteredBackground()
+
+        let started = await flow.startSessionFromControl(canPrompt: false, timeout: 5)
+        XCTAssertEqual(started, .ready)
+        XCTAssertTrue(flow.micActive)
+        flow.interrupted(.began)
+        XCTAssertEqual(live.shown?.display, .paused)
+        live.dismiss()
+        flow.interrupted(.ended(shouldResume: true))
+        XCTAssertFalse(flow.micActive)
+        XCTAssertFalse(flow.hasSession)
+        XCTAssertFalse(live.isShowing)
+        XCTAssertEqual(live.starts.count, 1)
+        XCTAssertGreaterThan(live.refused, 0, "the Live Activity wasn't asked for again before the microphone")
+        XCTAssertEqual(flow.lastEnd, .failed)
+        XCTAssertEqual(flow.state.message, FlowController.noLiveActivityToResumeMessage)
+        XCTAssertEqual(DictationStatus.load(from: paths)?.display, .off)
+
+        // The input lost (a route change), its Live Activity dismissed before the retry.
+        live.allowedStarts = 2
+        let again = await flow.startSessionFromControl(canPrompt: false, timeout: 5)
+        XCTAssertEqual(again, .ready)
+        XCTAssertTrue(live.isShowing)
+        flow.inputRetryDelay = 0.3
+        flow.interrupted(.inputLost("The route changed."))
+        live.dismiss()
+        try await wait("the session ended") { !flow.hasSession }
+        XCTAssertFalse(flow.micActive)
+        XCTAssertFalse(live.isShowing)
+        XCTAssertEqual(live.starts.count, 2)
+        XCTAssertEqual(flow.lastEnd, .failed)
+        XCTAssertEqual(flow.state.message, FlowController.noLiveActivityToResumeMessage)
+        XCTAssertEqual(DictationStatus.load(from: paths)?.display, .off)
+    }
+
+    /// What the control's rule leaves as it was: a session the app started turns its microphone back on after a call
+    /// with no Live Activity (Live Activities off); the control's own turns it back on once its Live Activity is shown
+    /// again, by the app on screen or as the microphone reopens.
+    @MainActor
+    func testOnlyTheControlsSessionNeedsItsLiveActivityToTurnTheMicrophoneBackOn() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let live = FakeLiveActivity()
+        live.failure = "Live Activities are off."
+        let flow = makeFlow(liveActivity: live)
+        live.micActive = { [weak flow] in flow?.micActive ?? false }
+        let paths = FlowPaths(root: root)
+        let started = await flow.startSessionAndWait(timeout: 5)
+        XCTAssertEqual(started, .ready)
+        flow.sceneEnteredBackground()
+        flow.interrupted(.began)
+        flow.interrupted(.ended(shouldResume: true))
+        try await wait("the microphone back") { DictationStatus.load(from: paths)?.isOn == true }
+        XCTAssertTrue(flow.micActive)
+        XCTAssertFalse(live.isShowing)
+        flow.endSession()
+        try await wait("the microphone off") { !flow.micActive }
+
+        live.failure = nil
+        live.allowedStarts = 1
+        let fromControl = await flow.startSessionFromControl(canPrompt: false, timeout: 5)
+        XCTAssertEqual(fromControl, .ready)
+        flow.interrupted(.began)
+        live.dismiss()
+        // On screen, iOS lets the app show it again.
+        live.allowedStarts = 2
+        flow.sceneBecameActive()
+        XCTAssertTrue(live.isShowing)
+        flow.interrupted(.ended(shouldResume: true))
+        try await wait("the microphone back") { DictationStatus.load(from: paths)?.isOn == true }
+        XCTAssertTrue(flow.micActive)
+        XCTAssertTrue(flow.hasSession)
+        XCTAssertEqual(live.shown?.display, .ready)
+        XCTAssertEqual(live.starts.count, 2)
+
+        // Dismissed during another call, and shown again as the microphone reopens (iOS allowing it).
+        flow.sceneEnteredBackground()
+        flow.interrupted(.began)
+        live.dismiss()
+        live.allowedStarts = 3
+        flow.interrupted(.ended(shouldResume: true))
+        try await wait("the microphone back") { DictationStatus.load(from: paths)?.isOn == true }
+        XCTAssertTrue(flow.micActive)
+        XCTAssertTrue(live.isShowing)
+        XCTAssertEqual(live.shown?.display, .ready)
+        XCTAssertEqual(live.starts.count, 3)
+
+        let ended = await flow.endSessionFromControl()
+        XCTAssertEqual(ended, .ended)
+        XCTAssertFalse(flow.micActive)
+        XCTAssertFalse(live.isShowing)
+        XCTAssertEqual(DictationStatus.load(from: paths)?.display, .off)
+    }
 }
 
 /// The Live Activity, as shown, without ActivityKit: what each start showed, with the microphone then.
@@ -1201,6 +1348,11 @@ final class FakeLiveActivity: LiveActivityPresenting {
     func end(_ status: DictationStatus) {
         shown = nil
         ended.append(status)
+    }
+
+    /// The user swiped it away (the app didn't end it).
+    func dismiss() {
+        shown = nil
     }
 
     func endLeftovers() {}

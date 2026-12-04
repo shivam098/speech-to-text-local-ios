@@ -148,7 +148,11 @@ stand-in (`Tests/StubSpeechEngine.swift`).
   (Live Activities turned off for the app, or the Live Activity gone before the microphone opened), it doesn't
   start, or, if the microphone was already on, it ends the session, and says why. Off with no Live Activity possible
   while the dictation pad records stops the pad's dictation as its Stop does (written and kept, not discarded), so
-  the microphone goes off. The first time, with the microphone permission not yet asked, the control opens the app to
+  the microphone goes off; so does a start whose Live Activity is gone while the pad has the microphone, and the
+  control then says the microphone is off only once it is. A session the control started keeps that rule for as long
+  as it's on: each time its microphone would turn back on (after a call or Siri, or a route change such as
+  headphones), its Live Activity is shown again first if it was dismissed; if iOS refuses (from the background), the
+  session ends instead and says why. A session started in the app is not affected. The first time, with the microphone permission not yet asked, the control opens the app to
   ask (iOS 26+; on iOS 18 open the app once first).
 - **The Live Activity** (Lock Screen and Dynamic Island) is on while a session is: the microphone as it is (Mic on,
   Listening, Writing, Paused, Ending), how long, and **End**. It updates when that changes, and stays until the
@@ -247,7 +251,9 @@ project.yml                 XcodeGen spec (the source of truth)
   the next time the app runs.
 - The control and the Live Activity need iOS 18 (on iOS 17 the app works without them). The control starts a session
   only with Live Activities on for the app, and iOS may still refuse a Live Activity (too many on at once, say):
-  then the control says why and leaves the microphone off.
+  then the control says why and leaves the microphone off. Dismissing the Live Activity while the control's session
+  records doesn't stop the microphone at once: the session ends at the next time its microphone would turn back on
+  (after a call or a route change) unless the app can show the Live Activity again then.
 - The end-to-end test runs the control and the Live Activity on a simulator, which has no Dynamic Island, real
   microphone or Action button: a locked iPhone, the Dynamic Island, the Action button, the microphone indicator and
   the memory limit can only be checked on a device.

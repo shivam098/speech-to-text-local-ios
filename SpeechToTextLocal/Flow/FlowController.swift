@@ -115,12 +115,16 @@ final class FlowController: ObservableObject {
     /// The session a Live Activity was last started for: one dismissed by the user is shown again only by the control
     /// or with the app on screen (iOS refuses other starts from the background).
     private var liveActivitySession: UUID?
-    /// The control's start attempt: its microphone turns on only while the Live Activity shows.
-    private var controlAttempt: Int?
+    /// The session whose microphone the control turned on: as long as it's on, its microphone opens (and opens again,
+    /// after a call or a route change) only while the Live Activity shows, as iOS requires of an audio-recording
+    /// intent. Started again by the app, it's an ordinary session.
+    private var controlSession: UUID?
 
     static let micOffMessage = "Microphone access is off. Turn it on in Settings › Speech To Text Local."
-    static let noLiveActivityMessage =
-        "The session's Live Activity isn't on screen, so the microphone stayed off. Try the control again."
+    static let noLiveActivity = "The session's Live Activity isn't on screen."
+    static let noLiveActivityMessage = "The session's Live Activity isn't on screen, so the session didn't start."
+    static let noLiveActivityToResumeMessage =
+        "The session's Live Activity isn't on screen, so the session ended instead of turning the microphone back on."
 
     init(
         engine: SpeechEngine = SpeechEngines.make(),
@@ -171,6 +175,7 @@ final class FlowController: ObservableObject {
         }
 
         audio.onInterruption = { [weak self] in self?.interrupted($0) }
+        audio.inputBlocked = { [weak self] in self?.controlInputBlocked() }
         // Commands left from before the app started are stale: their keyboard has given up.
         mailbox.clearInbox()
         publish(.state)
@@ -205,7 +210,12 @@ final class FlowController: ObservableObject {
 
     func startSession() {
         reloadSettings()
+        let attempts = machine.attempts
         openSession()
+        if machine.attempts != attempts {
+            // The app (on screen), the keyboard's link or the Action button opens the microphone, not the control.
+            controlSession = nil
+        }
     }
 
     /// Starts the session with the settings as already read.
@@ -256,23 +266,52 @@ final class FlowController: ObservableObject {
                 language: now.language, modelLabel: now.modelLabel, updatedAt: now.updatedAt)
             if let failure = startLiveActivity(shown) {
                 guard audio.isRunning else { return .failed(failure) }
-                let ended = hasSession ? "The session was ended" : "The dictation in the app was stopped"
-                let off = await turnMicOffWithoutLiveActivity()
-                return .failed(off == .micStillOn
-                    ? "\(failure) The microphone is still on."
-                    : "\(failure) \(ended), so the microphone is off.")
+                return .failed(await turnMicOffForControl(failure))
             }
         }
 
         openSession()
-        // `prepareSession` runs after this (it's a task), so it sees the attempt as the control's.
-        controlAttempt = machine.session?.preparing
+        if machine.session?.preparing != nil {
+            // `prepareSession` runs after this (it's a task): it sees the session as the control's.
+            controlSession = machine.session?.id
+        }
+
         liveActivitySession = machine.session?.id ?? liveActivitySession
         switch await waitUntilStarted(since: machine.attempts, timeout: timeout) {
         case .ready: return .ready
         case .stillStarting: return .stillStarting
-        case .failed(let message): return .failed(message)
+        case .failed(let message): return .failed(await controlStartFailed(message))
         }
+    }
+
+    /// The control's start failed: if the microphone is on (for the app's dictation) without a Live Activity, it's
+    /// turned off, the dictation stopped and kept. Says why, and how the microphone is, as checked.
+    private func controlStartFailed(_ message: String) async -> String {
+        guard audio.isRunning else {
+            return message == Self.noLiveActivityMessage ? "\(message) The microphone stayed off." : message
+        }
+
+        guard !liveActivity.isShowing else { return "\(message) The microphone is still on." }
+        return await turnMicOffForControl(message)
+    }
+
+    /// No Live Activity for the control with the microphone on: it goes off (`turnMicOffWithoutLiveActivity`), and
+    /// `why` says what was ended for that, and how the microphone is, as checked.
+    private func turnMicOffForControl(_ why: String) async -> String {
+        let ended = hasSession ? "The session was ended" : "The dictation in the app was stopped and kept"
+        let off = await turnMicOffWithoutLiveActivity()
+        return off == .micStillOn ? "\(why) The microphone is still on." : "\(why) \(ended), so the microphone is off."
+    }
+
+    /// Why the input may not open now: the control's session opens (and opens again) its microphone only with its Live
+    /// Activity on screen, shown again if iOS lets the app (on screen, or while the control's intent runs).
+    private func controlInputBlocked() -> String? {
+        guard let controlSession, machine.session?.id == controlSession, !liveActivity.isShowing else { return nil }
+        if startLiveActivity(currentStatus(Date())) == nil, liveActivity.isShowing {
+            return nil
+        }
+
+        return Self.noLiveActivity
     }
 
     /// The control turned off, or the Live Activity's End: ends the session as "End dictation session" does. If the
@@ -749,14 +788,17 @@ final class FlowController: ObservableObject {
         }
 
         guard machine.session?.preparing == attempt else { return }
-        if attempt == controlAttempt, !liveActivity.isShowing {
-            // The control's audio-recording intent must not record without its Live Activity (iOS stops the app).
+        // Checked even with the input already on (for the app's dictation): it's the session's microphone now.
+        if controlInputBlocked() != nil {
             send(.sessionFailed(attempt: attempt, message: Self.noLiveActivityMessage, now: Date()))
             return
         }
 
         do {
             try audio.start()
+        } catch AudioInputError.notAllowed {
+            send(.sessionFailed(attempt: attempt, message: Self.noLiveActivityMessage, now: Date()))
+            return
         } catch {
             Log.audio.error("audio didn't start: \(error.localizedDescription, privacy: .public)")
             send(.sessionFailed(
@@ -801,6 +843,10 @@ final class FlowController: ObservableObject {
     }
 
     private func tearDown(_ reason: FlowEndReason) {
+        if machine.session == nil {
+            controlSession = nil
+        }
+
         lastEnd = reason
         Log.flow.info("session ended: \(reason.rawValue, privacy: .public)")
         stopAudioIfUnneeded()
@@ -1005,6 +1051,11 @@ final class FlowController: ObservableObject {
         do {
             try audio.restart()
             send(.resumed(now: Date()))
+        } catch AudioInputError.notAllowed {
+            // The control's session without its Live Activity: it ends, saying why, rather than record without one.
+            Log.audio.error("not resumed: no Live Activity for the control's session")
+            send(.status(Self.noLiveActivityToResumeMessage))
+            send(.endSession(.failed, now: Date()))
         } catch {
             Log.audio.error("couldn't resume: \(error.localizedDescription, privacy: .public)")
             if machine.session != nil {
