@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 /// The keyboard: a view controller around the SwiftUI keyboard. Text goes in through `textDocumentProxy`.
-final class KeyboardViewController: UIInputViewController {
+final class KeyboardViewController: UIInputViewController, KeyboardHost {
     private let model = KeyboardModel.shared
     private var hosting: UIHostingController<KeyboardView>?
 

@@ -74,8 +74,10 @@ public struct TypedText: Equatable, Sendable {
     /// The cursor may have moved or the text changed since: it can't be shown to be where it was typed any more.
     public private(set) var isInvalidated = false
     /// Delivery is historical: moving the caret disarms undo, but doesn't undo a confirmed insertion.
-    public var insertionConfirmed: Bool { allStepsConfirmed && !typed.isEmpty }
-    private var allStepsConfirmed = true
+    public var insertionConfirmed: Bool { receipt == .confirmed }
+    /// init/check takes the pre-edit read; append verifies that write. An unconfirmed step fails the whole delivery.
+    private enum Receipt { case awaitingRead, confirmed, unconfirmed }
+    private var receipt: Receipt = .awaitingRead
     private var hadBeforeContext: Bool
 
     /// Typing begins in `hostID`, which reports `before` and `after` around the cursor.
@@ -93,7 +95,11 @@ public struct TypedText: Equatable, Sendable {
         if current != hostID || before != expectedBefore || (after ?? "") != expectedAfter {
             isInvalidated = true
         }
-        if current != hostID { allStepsConfirmed = false }
+        if current != hostID {
+            receipt = .unconfirmed
+        } else if receipt == .confirmed {
+            receipt = .awaitingRead
+        }
         hadBeforeContext = before != nil
         expectedBefore = before ?? ""
         expectedAfter = after ?? ""
@@ -112,14 +118,17 @@ public struct TypedText: Equatable, Sendable {
         expectedBefore = before ?? ""
         expectedAfter = after ?? ""
         let full = oldBefore + text
-        // A shortened read that also fits somewhere before the end of the expected insertion doesn't prove that
-        // the field took all of it (or any of it). Never delete pre-existing words in that case.
-        let confirmed = hadBeforeContext && !text.isEmpty && expectedBefore.hasSuffix(text)
+        // Even without a selection callback yet, a read consistent with just moving across the old suffix
+        // cannot prove an insert. An accepted insert normally leaves that suffix *after* the caret.
+        let couldBeOldSuffix = oldAfter.hasPrefix(text) && oldAfter.dropFirst(text.count).hasPrefix(expectedAfter)
+        // A shortened read that also fits before the end of the expected insertion doesn't prove all of it landed.
+        let confirmed = receipt == .awaitingRead && hadBeforeContext && !text.isEmpty && !couldBeOldSuffix
+            && expectedBefore.hasSuffix(text)
             && full.hasSuffix(expectedBefore) && oldAfter.hasPrefix(expectedAfter)
             && (expectedBefore == full || !full.dropLast().contains(expectedBefore))
         hadBeforeContext = before != nil
+        receipt = confirmed ? .confirmed : .unconfirmed
         if !confirmed {
-            allStepsConfirmed = false
             isInvalidated = true
         }
     }
@@ -127,6 +136,7 @@ public struct TypedText: Equatable, Sendable {
     /// Something other than the keyboard's own typing may have moved the cursor or changed the text.
     public mutating func invalidate() {
         isInvalidated = true
+        if receipt == .awaitingRead { receipt = .unconfirmed }
     }
 
     /// How many `deleteBackward` calls (one per character, as iOS deletes) take the typed text back; nil unless
@@ -134,7 +144,7 @@ public struct TypedText: Equatable, Sendable {
     /// last insert left it, and all of the typed text is seen right before the cursor (text boxes often report only
     /// part of the text: the current line, or the last few hundred characters).
     public func deleteCount(hostID current: String?, before: String?, after: String?) -> Int? {
-        guard !isInvalidated, !typed.isEmpty, current == hostID, (before ?? "") == expectedBefore,
+        guard !isInvalidated, insertionConfirmed, current == hostID, (before ?? "") == expectedBefore,
               (after ?? "") == expectedAfter, expectedBefore.hasSuffix(typed)
         else { return nil }
         return typed.count
