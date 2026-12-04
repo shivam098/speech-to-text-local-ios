@@ -18,3 +18,14 @@ xcuserdata/
 
 # macOS
 .DS_Store
+
+# Offline speech: engines (scripts/fetch-engines.sh), models (scripts/fetch-models.sh) and test audio
+# (scripts/make-test-audio.sh) are fetched or generated locally and never committed.
+/Packages/OfflineSpeech/Engines/
+/ModelCache/
+/Packages/OfflineSpeech/Tests/Audio/
+*.xcframework
+*.onnx
+*.bin
+*.wav
+*.zip

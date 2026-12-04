@@ -1,0 +1,623 @@
+import DictationKit
+import SwiftUI
+import ThumbFreeCore
+import UIKit
+
+@MainActor
+protocol KeyboardHost: AnyObject {
+    var hostID: String? { get }
+    var textDocumentProxy: UITextDocumentProxy { get }
+    var hasFullAccess: Bool { get }
+    var needsInputModeSwitchKey: Bool { get }
+    func advanceToNextInputMode()
+    @discardableResult func openApp(_ url: URL) -> Bool
+}
+
+/// The keyboard's side of the flow session. It never records (iOS keeps the microphone from keyboards): the app does,
+/// in a flow session, and this sends it start and stop, shows the level and the words, and types the text. One per
+/// extension process, so a dictation survives the keyboard being closed and opened again.
+@MainActor
+final class KeyboardModel: ObservableObject {
+    static let shared = KeyboardModel()
+
+    @Published private(set) var state: KeyboardFlowState
+    /// The session's news ("Didn't hear anything", "The app stopped").
+    @Published private(set) var message: String?
+    /// The keyboard's own, until the next key.
+    @Published private(set) var notice: String?
+    @Published private(set) var snapshot: FlowSnapshot?
+    /// The words heard but not typed yet.
+    @Published private(set) var preview = ""
+    @Published private(set) var level: Float = 0
+    @Published private(set) var startedAt: Date?
+    @Published private(set) var language: SpeechLanguage
+    /// A keyboard dictation that wasn't typed (it ended in another app or text box, or while the keyboard was
+    /// closed): "Insert: …". Worked out again from every snapshot read (`FlowSnapshot.insertOffer`).
+    @Published private(set) var pendingInsert: DictationResult?
+    @Published private(set) var canUndo = false
+    /// The clock key's list: recent dictations from History (the start of each), to type again.
+    @Published private(set) var showingHistory = false
+    @Published private(set) var recent: [HistoryExcerpt] = []
+    @Published private(set) var needsGlobeKey = false
+    @Published private(set) var returnKeyTitle = "return"
+
+    private var machine: KeyboardFlowMachine
+    private let mailbox: FlowMailbox
+    private let store: SettingsStore
+    private var observation: DarwinNotifier.Observation?
+    private var poll: Timer?
+    private weak var controller: KeyboardHost?
+    /// The keyboard is on screen (between `attach` and `detach`): only then is anything typed.
+    private var isAttached = false
+    /// The keyboard's own dictation, typed as it's spoken: what was typed, and where.
+    private var typing: (requestID: UUID, live: LiveTyping, insertion: Insertion)?
+    private var confirming: [UUID: Insertion] = [:]
+    private final class Insertion {
+        let hostID: String
+        var typed: TypedText?
+        var tail: Task<Void, Never>?
+        var cancelled = false
+
+        init(hostID: String) { self.hostID = hostID }
+    }
+    /// The last text typed here (a dictation, or one from History), for undo; nil once it can't be shown to be where
+    /// it was typed.
+    private var lastInsert: TypedText?
+    /// The keyboard is typing or deleting through the proxy: text and selection changes iOS reports meanwhile are its
+    /// own.
+    private var editing = false
+    /// Keyboard results typed or dismissed (or cancelled with ✕) by any keyboard (`SettingsStore.handledResults`,
+    /// shared by keyboard processes): never offered again. Showing one as a chip settles nothing.
+    private var settledResults: Set<UUID>
+    private var deleteTimer: Timer?
+    private var deleteRepeats = 0
+
+    init(mailbox: FlowMailbox = FlowMailbox(paths: .shared), store: SettingsStore = .shared) {
+        self.mailbox = mailbox
+        self.store = store
+        let now = Date()
+        machine = KeyboardFlowMachine(now: now)
+        state = machine.state
+        language = store.load().language
+        settledResults = store.handledResults()
+    }
+
+    private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
+
+    var modelLabel: String {
+        guard let snapshot, snapshot.hasLiveSession(at: Date()), !snapshot.modelLabel.isEmpty else {
+            return language.title
+        }
+
+        return snapshot.modelLabel
+    }
+
+    // MARK: The keyboard on screen
+
+    func attach(_ controller: KeyboardHost) {
+        self.controller = controller
+        isAttached = true
+        refreshKeys()
+        let full = controller.hasFullAccess
+        if full {
+            store.noteKeyboardShown(hasFullAccess: true)
+            // Another keyboard process may have typed or dismissed results meanwhile.
+            settledResults = store.handledResults()
+            if observation == nil {
+                observation = DarwinNotifier.shared.observe(FlowSignal.appToKeyboard) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.readSnapshot() }
+                }
+            }
+
+            poll?.invalidate()
+            poll = Timer.scheduledTimer(withTimeInterval: FlowTiming.pollInterval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pollTick() }
+            }
+        }
+
+        // The text box first, then the snapshot: a dictation that finished while the keyboard was away isn't typed
+        // into this text box unless it was started here.
+        snapshot = full ? mailbox.readSnapshot() : nil
+        run(machine.handle(.appeared(hasFullAccess: full, hostID: controller.hostID, snapshot: snapshot, now: Date())))
+        if showingHistory {
+            // History may have changed while the keyboard was away (new dictations, deleted or expired ones).
+            loadRecent()
+        }
+    }
+
+    func detach(_ controller: KeyboardHost) {
+        guard self.controller === controller else { return }
+        isAttached = false
+        poll?.invalidate()
+        poll = nil
+        observation?.cancel()
+        observation = nil
+        stopDeleteRepeat()
+        // Put away, the keyboard doesn't see the cursor move: nothing typed so far is taken back.
+        invalidateTyped()
+    }
+
+    /// iOS says the text or the selection changed: another text box, or the cursor moved or the text changed in this
+    /// one. Not for the keyboard's own typing, which iOS doesn't report (and `editing` covers).
+    func textChanged(_ controller: KeyboardHost) {
+        guard self.controller === controller else { return }
+        refreshKeys()
+        if !editing {
+            invalidateTyped()
+        }
+
+        let host = controller.hostID
+        if host != machine.hostID {
+            let full = controller.hasFullAccess
+            snapshot = full ? mailbox.readSnapshot() : nil
+            run(machine.handle(
+                .appeared(hasFullAccess: full, hostID: host, snapshot: snapshot, now: Date())))
+        }
+    }
+
+    private func refreshKeys() {
+        guard let controller else { return }
+        needsGlobeKey = controller.needsInputModeSwitchKey
+        returnKeyTitle = Self.title(for: controller.textDocumentProxy.returnKeyType ?? .default)
+    }
+
+    private func pollTick() {
+        readSnapshot()
+        run(machine.handle(.tick(now: Date())))
+    }
+
+    private func readSnapshot() {
+        let snap = mailbox.readSnapshot()
+        snapshot = snap
+        run(machine.handle(.snapshot(snap, now: Date())))
+    }
+
+    // MARK: Keys
+
+    func micTapped() {
+        notice = nil
+        showingHistory = false
+        guard state == .ready || state == .noSession else { return }
+        if state == .ready {
+            guard let controller, let host = controller.hostID else {
+                notice = "Select a text field and try again."
+                return
+            }
+            if host != machine.hostID {
+                run(machine.handle(.appeared(
+                    hasFullAccess: controller.hasFullAccess, hostID: host, snapshot: mailbox.readSnapshot(), now: Date())))
+                guard state == .ready else { return }
+            }
+        }
+        let before = state
+        run(machine.handle(.micTapped(language: language, now: Date())))
+        if before == .ready, let id = machine.ownRequestID, let host = machine.hostID, let proxy {
+            typing = (id, DictationText.liveTyping(
+                textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load()),
+                Insertion(hostID: host))
+            preview = ""
+            haptic(.medium)
+        }
+    }
+
+    func doneTapped() {
+        notice = nil
+        run(machine.handle(.doneTapped(now: Date())))
+        haptic(.light)
+    }
+
+    func cancelTapped() {
+        notice = nil
+        let id = machine.state.requestID
+        run(machine.handle(.cancelTapped(now: Date())))
+        if let id {
+            // Its text may be finished already (the app hadn't read ✕ yet): thrown away, not offered as "Insert".
+            settled(id, .discarded)
+            sync()
+        }
+
+        haptic(.light)
+    }
+
+    func startSessionTapped() {
+        run(machine.handle(.startSessionTapped))
+    }
+
+    func openSetup() {
+        controller?.openApp(FlowURL.setup)
+    }
+
+    func toggleLanguage() {
+        notice = nil
+        let choice = store.keyboardLanguage(with: snapshot, togglingFrom: language)
+        language = choice.language
+        if let command = choice.command {
+            send(command)
+        }
+
+        haptic(.light)
+    }
+
+    func space() {
+        notice = nil
+        invalidateTyped()
+        proxy?.insertText(" ")
+    }
+
+    func returnKey() {
+        notice = nil
+        invalidateTyped()
+        proxy?.insertText("\n")
+    }
+
+    func deleteDown() {
+        notice = nil
+        invalidateTyped()
+        proxy?.deleteBackward()
+        deleteRepeats = 0
+        deleteTimer?.invalidate()
+        deleteTimer = Timer.scheduledTimer(withTimeInterval: KeyRepeat.initialDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.repeatDelete() }
+        }
+    }
+
+    private func repeatDelete() {
+        proxy?.deleteBackward()
+        deleteRepeats += 1
+        deleteTimer = Timer.scheduledTimer(
+            withTimeInterval: KeyRepeat.interval(afterRepeats: deleteRepeats), repeats: false
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.repeatDelete() }
+        }
+    }
+
+    func deleteUp() {
+        stopDeleteRepeat()
+    }
+
+    private func stopDeleteRepeat() {
+        deleteTimer?.invalidate()
+        deleteTimer = nil
+    }
+
+    func nextKeyboard() {
+        controller?.advanceToNextInputMode()
+    }
+
+    /// Takes back the last dictation typed, if it's still right before the cursor, where it was typed.
+    func undo() {
+        guard let inserted = lastInsert else { return }
+        if !takeBack(inserted) {
+            notice = "The text around the cursor changed, so nothing was undone."
+        }
+
+        lastInsert = nil
+        syncUndo()
+        haptic(.light)
+    }
+
+    /// Types the dictation on the "Insert" chip here, if it's still on offer: checked again against the snapshot as
+    /// it is now (another keyboard may have typed it, or it's too old).
+    func insertPending() {
+        notice = nil
+        guard let shown = pendingInsert, confirming[shown.requestID] == nil else { return }
+        guard let host = controller?.hostID, let proxy else {
+            notice = "Select a text field and try again."
+            return
+        }
+        settledResults = store.handledResults()
+        guard let fresh = mailbox.readSnapshot() else {
+            notice = "Couldn't reach the app. Try again."
+            return
+        }
+
+        guard let result = fresh.offered(shown.requestID, excluding: settledResults, at: Date()) else {
+            notice = "That dictation can no longer be inserted."
+            readSnapshot()
+            return
+        }
+
+        let typing = DictationText.liveTyping(
+            textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
+        finishInsertion(result, live: typing, insertion: Insertion(hostID: host), manual: true)
+        sync()
+    }
+
+    func dismissPending() {
+        guard let result = pendingInsert else { return }
+        settled(result.requestID, .discarded)
+        sync()
+    }
+
+    /// A keyboard result was typed or thrown away: the app drops it from the snapshot, and no keyboard offers it again.
+    private func settled(_ requestID: UUID, _ delivery: FlowCommand.Delivery) {
+        settledResults.insert(requestID)
+        store.noteHandled(requestID)
+        send(.ack(requestID, delivery))
+    }
+
+    func toggleHistory() {
+        notice = nil
+        if showingHistory {
+            showingHistory = false
+            return
+        }
+
+        loadRecent()
+        showingHistory = true
+    }
+
+    /// The newest 20, read without loading the whole file (keyboards get very little memory).
+    private func loadRecent() {
+        recent = HistoryStore.shared.recent(limit: 20)
+    }
+
+    /// Types a dictation from History again, where the cursor is: read in full now, if it's still there.
+    func insertHistory(_ excerpt: HistoryExcerpt) {
+        guard let host = controller?.hostID, let proxy else { return }
+        guard let item = HistoryStore.shared.item(for: excerpt) else {
+            notice = "That dictation is no longer in History."
+            loadRecent()
+            return
+        }
+
+        notice = nil
+        var typed = beforeInsert(nil, hostID: host, proxy: proxy)
+        let before = typed.expectedBefore
+        let text = (before.isEmpty || before.last?.isWhitespace == true ? "" : " ") + item.text
+        edit { proxy.insertText(text) }
+        typed.append(text, before: proxy.documentContextBeforeInput, after: proxy.documentContextAfterInput)
+        lastInsert = typed.isInvalidated ? nil : typed
+        showingHistory = false
+        syncUndo()
+        haptic(.light)
+    }
+
+    // MARK: The machine
+
+    private func run(_ effects: [KeyboardFlowEffect]) {
+        for effect in effects {
+            switch effect {
+            case .send(let command):
+                send(command)
+            case .openApp(let url):
+                if controller?.openApp(url) != true {
+                    notice = "Open Speech To Text Local and tap Start session."
+                }
+            case .progress(let progress, let own):
+                show(progress, own: own)
+            case .deliver(let result, let insert):
+                deliver(result, insert: insert)
+            case .discardTyped(let requestID):
+                discard(requestID)
+            }
+        }
+
+        sync()
+    }
+
+    private func sync() {
+        if state != machine.state {
+            state = machine.state
+        }
+
+        if state.isDictating {
+            showingHistory = false
+        } else {
+            level = 0
+            startedAt = nil
+            if typing == nil {
+                preview = ""
+            }
+        }
+
+        if message != machine.message {
+            message = machine.message
+        }
+        let choice = store.keyboardLanguage(with: machine.snapshot)
+        if let command = choice.command {
+            send(command)
+        }
+        if language != choice.language {
+            language = choice.language
+        }
+
+        // A keyboard dictation that ended while this keyboard wasn't looking (closed, or in another app): offered here.
+        let offer = state.isDictating
+            ? nil
+            : FlowSnapshot.insertOffer(
+                in: machine.snapshot, shown: pendingInsert, settled: settledResults.union(confirming.keys), at: Date())
+        if pendingInsert != offer {
+            pendingInsert = offer
+        }
+    }
+
+    private func send(_ command: FlowCommand) {
+        do {
+            _ = try mailbox.send(command)
+            DarwinNotifier.shared.post(FlowSignal(command.kind))
+        } catch {
+            notice = "Couldn't reach the app. Is Full Access on?"
+        }
+    }
+
+    /// Text may be typed for a dictation started in `hostID`: the keyboard is on screen, in that text box.
+    private func canType(into hostID: String?) -> Bool {
+        guard isAttached, let hostID, let controller else { return false }
+        return controller.hostID == hostID
+    }
+
+    private func show(_ progress: DictationProgress, own: Bool) {
+        level = progress.level
+        startedAt = progress.startedAt
+        if own, canType(into: progress.hostID), let typing, typing.requestID == progress.requestID {
+            let step = typing.live.update(progress.phrases, progress.partial)
+            enqueue(step.type, into: typing.insertion)
+            preview = step.pending
+        } else {
+            preview = LiveText.join(progress.phrases, progress.partial)
+        }
+    }
+
+    private func deliver(_ result: DictationResult, insert: Bool) {
+        defer {
+            typing = nil
+            preview = ""
+            syncUndo()
+        }
+
+        settledResults.formUnion(store.handledResults())
+        guard !settledResults.contains(result.requestID) else { return }
+        guard insert, let host = result.hostID, canType(into: host), let proxy else {
+            // Kept for an "Insert" chip (`sync`), here or in the text box it was meant for.
+            send(.ack(result.requestID, .awaitingInsertion))
+            return
+        }
+
+        let own = typing?.requestID == result.requestID ? typing : nil
+        let live = own?.live ?? DictationText.liveTyping(
+            textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load())
+        finishInsertion(result, live: live, insertion: own?.insertion ?? Insertion(hostID: host), manual: false)
+    }
+
+    /// The proxy can echo insertText optimistically while the host is still deciding whether to accept it.
+    /// Verify from a later read, serializing live chunks so an unconfirmed edit never leads to more typing.
+    private func enqueue(_ text: String, into insertion: Insertion) {
+        guard !text.isEmpty else { return }
+        let previous = insertion.tail
+        insertion.tail = Task {
+            await previous?.value
+            guard !insertion.cancelled, insertion.typed?.insertionConfirmed != false else { return }
+            guard canType(into: insertion.hostID), let proxy else {
+                insertion.cancelled = true
+                return
+            }
+            insertion.typed = beforeInsert(insertion.typed, hostID: insertion.hostID, proxy: proxy)
+            edit { proxy.insertText(text) }
+            try? await Task.sleep(for: .milliseconds(500))
+            let current = canType(into: insertion.hostID) ? self.proxy : nil
+            insertion.typed?.append(
+                text, before: current?.documentContextBeforeInput, after: current?.documentContextAfterInput)
+        }
+    }
+
+    private func finishInsertion(_ result: DictationResult, live: LiveTyping, insertion: Insertion, manual: Bool) {
+        guard confirming[result.requestID] == nil else { return }
+        confirming[result.requestID] = insertion
+        lastInsert = nil
+        syncUndo()
+        enqueue(live.finish(result.phrases), into: insertion)
+        Task {
+            await insertion.tail?.value
+            confirming.removeValue(forKey: result.requestID)
+            if let typed = insertion.typed, typed.insertionConfirmed, typed.typed == live.typed, !live.phrasesChanged {
+                lastInsert = typed.isInvalidated ? nil : typed
+                settled(result.requestID, .inserted)
+                if manual { haptic(.medium) } else { notifyHaptic(.success) }
+            } else {
+                // Automatic delivery is over. Only the user's Insert tap tries again.
+                notice = "Couldn't confirm insertion. Check the field before tapping Insert to retry."
+                send(.ack(result.requestID, .awaitingInsertion))
+            }
+            sync()
+            syncUndo()
+        }
+    }
+
+    /// ✕: whatever this dictation typed while it was spoken is taken back.
+    private func discard(_ requestID: UUID) {
+        defer {
+            if typing?.requestID == requestID {
+                typing = nil
+            }
+
+            preview = ""
+        }
+
+        guard let typing, typing.requestID == requestID else { return }
+        let insertion = typing.insertion
+        insertion.cancelled = true
+        confirming[requestID] = insertion
+        Task {
+            await insertion.tail?.value
+            confirming.removeValue(forKey: requestID)
+            if let typed = insertion.typed, !takeBack(typed) {
+                notice = "The cursor moved or the text changed, so the words already typed were left."
+            }
+        }
+    }
+
+    private func beforeInsert(_ previous: TypedText?, hostID: String, proxy: UITextDocumentProxy) -> TypedText {
+        // nil can mean either an empty field or a host that isn't reporting its text.
+        let before = proxy.documentContextBeforeInput ?? (proxy.hasText ? nil : "")
+        let after = proxy.documentContextAfterInput
+        guard var typed = previous else {
+            return TypedText(hostID: hostID, before: before, after: after)
+        }
+        typed.check(hostID: hostID, before: before, after: after)
+        return typed
+    }
+
+    /// The keyboard's own typing: what iOS reports meanwhile isn't somebody else's.
+    private func edit(_ change: () -> Void) {
+        editing = true
+        defer { editing = false }
+        change()
+    }
+
+    /// Something other than the keyboard's own typing may have moved the cursor or changed the text: undo and ✕ take
+    /// nothing typed before now back.
+    private func invalidateTyped() {
+        typing?.insertion.typed?.invalidate()
+        for insertion in confirming.values { insertion.typed?.invalidate() }
+        if lastInsert != nil {
+            lastInsert = nil
+            syncUndo()
+        }
+    }
+
+    /// Deletes typed text if it's still right before the cursor, in the text box and place it was typed.
+    private func takeBack(_ typed: TypedText) -> Bool {
+        guard isAttached, let controller else { return false }
+        let proxy = controller.textDocumentProxy
+        guard let count = typed.deleteCount(
+            hostID: controller.hostID, before: proxy.documentContextBeforeInput, after: proxy.documentContextAfterInput)
+        else { return false }
+        edit {
+            for _ in 0..<count {
+                proxy.deleteBackward()
+            }
+        }
+
+        return true
+    }
+
+    private func syncUndo() {
+        canUndo = lastInsert != nil
+    }
+
+    private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
+        guard controller?.hasFullAccess == true, store.load().haptics else { return }
+        UIImpactFeedbackGenerator(style: style).impactOccurred()
+    }
+
+    private func notifyHaptic(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        guard controller?.hasFullAccess == true, store.load().haptics else { return }
+        UINotificationFeedbackGenerator().notificationOccurred(type)
+    }
+
+    static func title(for returnKey: UIReturnKeyType) -> String {
+        switch returnKey {
+        case .go: return "go"
+        case .google, .yahoo, .search: return "search"
+        case .join: return "join"
+        case .next: return "next"
+        case .route: return "route"
+        case .send: return "send"
+        case .done: return "done"
+        case .emergencyCall: return "call"
+        case .continue: return "continue"
+        default: return "return"
+        }
+    }
+}

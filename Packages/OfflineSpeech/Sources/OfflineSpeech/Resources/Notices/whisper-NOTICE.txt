@@ -1,0 +1,31 @@
+whisper.xcframework: whisper.cpp 1.9.5 (https://github.com/ggml-org/whisper.cpp, commit
+d1be6fde11ac6e0407606b4e42fe72d34add8037) with ggml, as whisper.cpp's own build of that commit for Apple platforms: the
+whisper-b5454-xcframework.zip asset of its release b5454
+(SHA-256 e57f8c48933000acabc13bb913fbe82805d483a2deff692cc6738836bd92393b), of which only the iOS
+slices are used, unmodified. whisper.cpp and ggml are under the license that follows.
+
+================================================================================
+whisper.cpp and ggml
+================================================================================
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

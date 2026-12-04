@@ -10,20 +10,56 @@ settings:
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_LANGUAGE: en
+packages:
+  # The flow session, the app <-> keyboard messages, settings, History and the Mac's text pipeline (ThumbFreeCore).
+  DictationKit:
+    path: Packages/DictationKit
+  # The offline models (English fast, live and accurate; Hindi + English fast and accurate). App target only: a
+  # keyboard gets about 50 MB of memory, less than any model needs. Needs scripts/fetch-engines.sh first.
+  OfflineSpeech:
+    path: Packages/OfflineSpeech
 targets:
   SpeechToTextLocal:
     type: application
     platform: iOS
     sources:
       - path: SpeechToTextLocal
+      - path: SpeechToTextLocalShared
+    dependencies:
+      - package: DictationKit
+      - package: OfflineSpeech
+      - target: SpeechToTextLocalKeyboard
+      - target: SpeechToTextLocalWidgets
+    entitlements:
+      path: SpeechToTextLocal/SpeechToTextLocal.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.speechtotextlocal.app
+        # More memory for the accurate models (the app only: the keyboard and the widgets never load one). Signing
+        # it needs a paid Apple Developer Program team.
+        com.apple.developer.kernel.increased-memory-limit: true
+    info:
+      path: SpeechToTextLocal/Info.plist
+      properties:
+        CFBundleDisplayName: Speech To Text Local
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # A flow session keeps the app running in the background with the microphone on, as a voice recorder does.
+        UIBackgroundModes:
+          - audio
+        # The session's Live Activity: iOS stops recording started by the control without one.
+        NSSupportsLiveActivities: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.speechtotextlocal.app
+            CFBundleURLSchemes:
+              - speechtotextlocal
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app
         PRODUCT_NAME: SpeechToTextLocal
         GENERATE_INFOPLIST_FILE: "YES"
         INFOPLIST_KEY_CFBundleDisplayName: Speech To Text Local
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: Speech To Text Local needs the microphone to turn your voice into text.
-        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Speech To Text Local uses on-device speech recognition to transcribe your voice privately.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Speech To Text Local listens while a dictation session is on and turns your voice into text on this iPhone.
         INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
@@ -31,17 +67,113 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic
+        # bundle-models.sh reads ModelCache/ and writes into the app.
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        # The models inside the app: all (1.8 GB), small (no accurate models, 300 MB) or none.
+        STT_MODEL_SET: all
+    postBuildScripts:
+      - name: Bundle speech models
+        script: '"${SRCROOT}/scripts/bundle-models.sh"'
+        basedOnDependencyAnalysis: false
+  # The keyboard: a mic button, ✓ / ✕ and a few keys. iOS keeps the microphone from keyboards, so it asks the app
+  # (through the App Group, which needs Full Access) to record and transcribe.
+  SpeechToTextLocalKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: SpeechToTextLocalKeyboard
+    dependencies:
+      - package: DictationKit
+    entitlements:
+      path: SpeechToTextLocalKeyboard/SpeechToTextLocalKeyboard.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.speechtotextlocal.app
+    info:
+      path: SpeechToTextLocalKeyboard/Info.plist
+      properties:
+        CFBundleDisplayName: Speech To Text Local
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes:
+            RequestsOpenAccess: true
+            PrimaryLanguage: en-IN
+            IsASCIICapable: false
+            PrefersRightToLeft: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app.keyboard
+        PRODUCT_NAME: SpeechToTextLocalKeyboard
+        GENERATE_INFOPLIST_FILE: "YES"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+  # The "Dictation session" control (Control Center, the Lock Screen, the Action button) and the session's Live
+  # Activity. iOS 18 and later; the intents run in the app (SpeechToTextLocalShared is compiled into both).
+  SpeechToTextLocalWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: SpeechToTextLocalWidgets/Sources
+      - path: SpeechToTextLocalShared
+    dependencies:
+      - package: DictationKit
+    entitlements:
+      path: SpeechToTextLocalWidgets/SpeechToTextLocalWidgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.speechtotextlocal.app
+    info:
+      path: SpeechToTextLocalWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: Speech To Text Local
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app.widgets
+        PRODUCT_NAME: SpeechToTextLocalWidgets
+        GENERATE_INFOPLIST_FILE: "YES"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        CODE_SIGN_STYLE: Automatic
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG WIDGET_EXTENSION
+        Release:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: WIDGET_EXTENSION
   SpeechToTextLocalTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - path: Tests
+      - path: SpeechToTextLocalKeyboard/KeyboardModel.swift
     dependencies:
       - target: SpeechToTextLocal
     settings:
       base:
         GENERATE_INFOPLIST_FILE: "YES"
         PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app.tests
+  # The end-to-end check on a simulator: session, keyboard, text typed into another app (see README).
+  SpeechToTextLocalUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: SpeechToTextLocal
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: "YES"
+        PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app.uitests
+        TEST_TARGET_NAME: SpeechToTextLocal
 schemes:
   SpeechToTextLocal:
     build:
@@ -53,3 +185,12 @@ schemes:
       config: Debug
       targets:
         - SpeechToTextLocalTests
+  SpeechToTextLocalE2E:
+    build:
+      targets:
+        SpeechToTextLocal: all
+        SpeechToTextLocalUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - SpeechToTextLocalUITests
