@@ -68,6 +68,17 @@ It also says keyboards must not “Launch other apps besides Settings.”
 - Setup reports a **prior** successful group connection, not current keyboard installation or grant status.
   The app no longer probes `AppleKeyboards` or enumerates active input methods.
 
+## In-app privacy policy access
+
+Settings → Privacy & data use explains on-device recognition, keyboard Full
+Access, and what deleting History does and does not erase. The help works
+offline. The publisher's policy link appears only when the app is built with
+`STT_PRIVACY_POLICY_URL` set to an HTTPS URL with a host. No default policy URL
+is supplied. For submission, set the **owner-approved, publicly reachable**
+URL on the archive build and in App Store Connect. Check the archived app's
+`STTPrivacyPolicyURL` value and open the link on the signed candidate. Local
+help without a published policy does not clear this gate.
+
 ## Required-reason APIs in the shipped bundles
 
 [Apple's rules](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api)

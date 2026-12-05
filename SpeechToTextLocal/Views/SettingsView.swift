@@ -102,6 +102,8 @@ struct SettingsView: View {
                 Section {
                     Button("Setup guide") { showSetup = true }
                         .accessibilityIdentifier("settings.setup")
+                    NavigationLink("Privacy & data use") { privacyDetails }
+                        .accessibilityIdentifier("settings.privacy")
                     LabeledContent("Engine", value: flow.engine.name)
                     LabeledContent("Version", value: Self.version)
                     NavigationLink("Acknowledgements") {
@@ -117,6 +119,27 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
         }
+    }
+
+    private var privacyDetails: some View {
+        List {
+            if let value = Bundle.main.object(forInfoDictionaryKey: "STTPrivacyPolicyURL") as? String,
+               let url = URL(string: value), url.scheme?.lowercased() == "https",
+               let host = url.host, !host.isEmpty {
+                Link("Publisher's privacy policy", destination: url)
+                    .accessibilityIdentifier("privacy.policy")
+            }
+            Section("Microphone and keyboard") {
+                Text("The app turns speech into text on this device. A voice session keeps the microphone active until you end the session or it times out.")
+                Text("You can type without Full Access. Voice and History use Full Access so the keyboard can communicate with the app. Text you insert goes to the app you are typing in.")
+            }
+            Section("History and copies") {
+                Text("Turn off Keep history in Settings to delete saved History, or delete individual entries in History. This does not erase the dictation pad, text already inserted into other apps, or copies on the clipboard.")
+                    .accessibilityIdentifier("privacy.history")
+            }
+        }
+        .navigationTitle("Privacy & data use")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var modelsSummary: String {

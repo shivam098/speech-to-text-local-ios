@@ -482,6 +482,22 @@ final class FlowE2ETests: XCTestCase {
         shortcuts.otherElements[title].buttons.firstMatch
     }
 
+    func testPrivacyInformationIsAvailableOffline() {
+        launchApp()
+        openTab("Settings")
+        let privacy = app.buttons["settings.privacy"]
+        for _ in 0..<5 where !privacy.isHittable { app.swipeUp() }
+        XCTAssertTrue(privacy.isHittable)
+        privacy.tap()
+        XCTAssertTrue(app.navigationBars["Privacy & data use"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["privacy.history"].exists)
+        if let expected = env["E2E_EXPECT_POLICY_LINK"] {
+            let link = app.descendants(matching: .any)["privacy.policy"].firstMatch
+            XCTAssertEqual(link.exists, expected == "1", "configured publisher policy link")
+            print("Checked publisher policy link: expected \(expected), present \(link.exists)")
+        }
+    }
+
     /// Settings › Acknowledgements: the engines' versions and the engines' and models' licence notices.
     func testAcknowledgements() throws {
         launchApp()

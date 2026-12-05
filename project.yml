@@ -44,6 +44,7 @@ targets:
         CFBundleDisplayName: Speech To Text Local
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        STTPrivacyPolicyURL: $(STT_PRIVACY_POLICY_URL)
         # A flow session keeps the app running in the background with the microphone on, as a voice recorder does.
         UIBackgroundModes:
           - audio
