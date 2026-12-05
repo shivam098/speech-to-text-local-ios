@@ -5,8 +5,7 @@ import SwiftUI
 struct SessionView: View {
     @EnvironmentObject private var flow: FlowController
     @Binding var showSetup: Bool
-    @State private var keyboardAdded = KeyboardSetup.isAdded
-    @State private var fullAccess = KeyboardSetup.hasFullAccess
+    @State private var hasConnected = KeyboardSetup.hasConnected
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -44,12 +43,11 @@ struct SessionView: View {
     }
 
     private var setupDone: Bool {
-        keyboardAdded && fullAccess && (flow.micPermission == .granted || flow.usesTestAudio)
+        hasConnected && (flow.micPermission == .granted || flow.usesTestAudio)
     }
 
     private func refreshSetup() {
-        keyboardAdded = KeyboardSetup.isAdded
-        fullAccess = KeyboardSetup.hasFullAccess
+        hasConnected = KeyboardSetup.hasConnected
     }
 
     private var goBackBanner: some View {
@@ -88,11 +86,11 @@ struct SessionView: View {
             CheckRow(
                 title: "Add the keyboard",
                 detail: "Settings › General › Keyboard › Keyboards › Add New Keyboard › Speech To Text Local.",
-                done: keyboardAdded)
+                done: hasConnected)
             CheckRow(
-                title: "Allow Full Access",
-                detail: "So the keyboard can reach this app. Nothing you say leaves your iPhone.",
-                done: fullAccess)
+                title: "Optional: connect voice features",
+                detail: "Typing works without Full Access. For offline voice and History, allow Full Access and show the keyboard once.",
+                done: hasConnected)
             CheckRow(
                 title: "Allow the microphone",
                 detail: flow.usesTestAudio ? "Test audio replaces the microphone in this build." : "The app listens; keyboards can't.",
@@ -234,7 +232,7 @@ struct SessionCard: View {
                         .foregroundStyle(.orange)
                 }
 
-                Text("Start a session to dictate with the keyboard. While it's on, the microphone stays on and iOS shows its orange dot; only what you say between the keyboard's mic and ✓ becomes text, on this iPhone.")
+                Text("Start a session to dictate with the keyboard. While it's on, the microphone stays on and iOS shows its orange dot; only what you say between the keyboard's mic and ✓ becomes text, on this device.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             case .starting:

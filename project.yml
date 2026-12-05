@@ -49,6 +49,11 @@ targets:
           - audio
         # The session's Live Activity: iOS stops recording started by the control without one.
         NSSupportsLiveActivities: true
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         CFBundleURLTypes:
           - CFBundleURLName: com.speechtotextlocal.app
             CFBundleURLSchemes:
@@ -120,9 +125,11 @@ targets:
     deploymentTarget: "18.0"
     sources:
       - path: SpeechToTextLocalWidgets/Sources
+      - path: SpeechToTextLocalWidgets/PrivacyInfo.xcprivacy
       - path: SpeechToTextLocalShared
     dependencies:
       - package: DictationKit
+        product: DictationStatusKit
     entitlements:
       path: SpeechToTextLocalWidgets/SpeechToTextLocalWidgets.entitlements
       properties:
@@ -155,6 +162,8 @@ targets:
     sources:
       - path: Tests
       - path: SpeechToTextLocalKeyboard/KeyboardModel.swift
+      - path: SpeechToTextLocalKeyboard/KeyboardView.swift
+      - path: SpeechToTextLocalKeyboard/KeyboardViewController.swift
     dependencies:
       - target: SpeechToTextLocal
     settings:

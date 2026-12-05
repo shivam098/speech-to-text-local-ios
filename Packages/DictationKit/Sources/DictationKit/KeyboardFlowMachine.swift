@@ -2,11 +2,11 @@ import Foundation
 
 /// What the keyboard shows.
 public enum KeyboardFlowState: Equatable, Sendable {
-    /// Without Full Access the keyboard can't reach the App Group: it explains how to turn it on.
+    /// Voice is unavailable. Character keys work without accessing the App Group.
     case needsFullAccess
     /// The app's heartbeat is old: a ping was sent, waiting for the app to answer.
     case checking(since: Date)
-    /// No session (or the app is gone): "Start session" opens the app.
+    /// No session: type locally, or manually start voice in the app or with its control.
     case noSession
     /// The session is starting in the app.
     case sessionStarting
@@ -44,14 +44,11 @@ public enum KeyboardFlowEvent: Equatable, Sendable {
     case micTapped(language: SpeechLanguage, now: Date)
     case doneTapped(now: Date)
     case cancelTapped(now: Date)
-    case startSessionTapped
     case tick(now: Date)
 }
 
 public enum KeyboardFlowEffect: Equatable, Sendable {
     case send(FlowCommand)
-    /// Opens the app (the responder chain's openURL).
-    case openApp(URL)
     /// The dictation's progress. `own`: this keyboard started it in this text box, so finished phrases may be typed.
     case progress(DictationProgress, own: Bool)
     /// The dictation is over. `insert`: type it here (this keyboard started it, in this text box); otherwise it's kept
@@ -107,8 +104,9 @@ public struct KeyboardFlowMachine: Sendable {
         case .appeared(let hasFullAccess, let host, let snap, let now):
             hostID = host
             guard hasFullAccess else {
+                self = KeyboardFlowMachine(now: now)
+                self.hostID = host
                 state = .needsFullAccess
-                snapshot = nil
                 return []
             }
 
@@ -128,6 +126,7 @@ public struct KeyboardFlowMachine: Sendable {
             return [.send(.ping(at: now))] + refresh(now: now)
 
         case .snapshot(let snap, let now):
+            guard state != .needsFullAccess else { return [] }
             snapshot = snap
             return refresh(now: now)
 
@@ -140,8 +139,6 @@ public struct KeyboardFlowMachine: Sendable {
                 message = nil
                 state = .starting(requestID: id, since: now)
                 return [.send(.start(id, language: language, hostID: hostID, at: now))]
-            case .noSession:
-                return [.openApp(FlowURL.startSession)]
             default:
                 // Extra taps while a dictation runs are ignored.
                 return []
@@ -167,9 +164,6 @@ public struct KeyboardFlowMachine: Sendable {
             state = snapshot?.hasLiveSession(at: now) == true ? .ready : .noSession
             message = nil
             return queue(.cancel, id, now: now) + [.discardTyped(requestID: id)]
-
-        case .startSessionTapped:
-            return [.openApp(FlowURL.startSession)]
 
         case .tick(let now):
             let effects = timeouts(now: now)

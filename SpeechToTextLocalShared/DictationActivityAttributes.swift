@@ -1,5 +1,5 @@
 import ActivityKit
-import DictationKit
+import DictationStatusKit
 import Foundation
 
 /// The flow session's Live Activity (Lock Screen and Dynamic Island): shown while a session is on, so the control and

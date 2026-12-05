@@ -59,41 +59,6 @@ public struct DictationStatus: Codable, Hashable, Sendable {
         self.updatedAt = updatedAt
     }
 
-    /// The session from its snapshot, `micOn` as the app checked it, and `ending` while it waits for its last
-    /// dictation to be written.
-    public init(snapshot: FlowSnapshot, micOn: Bool, ending: Bool, now: Date) {
-        self.init(
-            sessionID: snapshot.sessionID,
-            display: Self.display(phase: snapshot.phase, micOn: micOn, ending: ending),
-            micOn: micOn,
-            sessionStartedAt: snapshot.sessionStartedAt,
-            dictationStartedAt: snapshot.sessionID == nil ? nil : snapshot.dictation?.startedAt,
-            language: snapshot.language,
-            modelLabel: snapshot.modelLabel,
-            message: snapshot.message,
-            updatedAt: now)
-    }
-
-    /// A session whose phase says the microphone is on, but whose microphone isn't, shows paused.
-    public static func display(phase: FlowPhase, micOn: Bool, ending: Bool) -> Display {
-        switch phase {
-        case .off:
-            return micOn ? .dictatingInApp : .off
-        case _ where ending:
-            return .ending
-        case .starting:
-            return .starting
-        case .paused:
-            return .paused
-        case .ready:
-            return micOn ? .ready : .paused
-        case .listening:
-            return micOn ? .listening : .paused
-        case .transcribing:
-            return micOn ? .transcribing : .paused
-        }
-    }
-
     /// The session is on with its microphone on: the control shows on.
     public var isOn: Bool {
         sessionID != nil && micOn && (display == .ready || display == .listening || display == .transcribing)
@@ -151,19 +116,11 @@ public struct DictationStatus: Codable, Hashable, Sendable {
         }
     }
 
-    public static func load(from paths: FlowPaths) -> DictationStatus? {
-        guard let data = try? Data(contentsOf: paths.status) else { return nil }
+    public static func load(at url: URL) -> DictationStatus? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
         return try? decoder.decode(DictationStatus.self, from: data)
     }
 
-    public func write(to paths: FlowPaths) throws {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .millisecondsSince1970
-        let data = try encoder.encode(self)
-        try FileManager.default.createDirectory(
-            at: paths.status.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: paths.status, options: .atomic)
-    }
 }

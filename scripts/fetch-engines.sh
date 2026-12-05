@@ -12,8 +12,8 @@
 #   release pull request. That tree differs from the v2.0.1 tag's (af2d8d81) only in Package.swift, the SwiftPM
 #   manifest with the checksums of these zips, which was written after they were built.
 #
-# Both are upstream release artifacts pinned by SHA-256 and used unmodified. The only change is that the slices for
-# other platforms (macOS, tvOS, visionOS) are left out, by repackaging the iOS slices with
+# Both are upstream release artifacts pinned by SHA-256. The engine code is unchanged. For Sherpa we add the
+# integration's file-metadata privacy manifest. Other platforms are left out by repackaging the iOS slices with
 # `xcodebuild -create-xcframework`. The headers the Swift code compiles against are pinned too (they are the same as
 # ThumbFree for Mac's engines), and the C functions it calls are checked in both slices. Dynamic frameworks are embedded
 # once in the app and can be shared with its extensions; SwiftPM binary targets need no build settings in the app.
@@ -101,6 +101,7 @@ SherpaOnnxOnlinePunctuationAddPunct SherpaOnnxOnlinePunctuationFreeText"
 root=$(cd "$(dirname "$0")/.." && pwd)
 package=$root/Packages/OfflineSpeech
 engines=$package/Engines
+sherpa_privacy=$package/Packaging/SherpaOnnxC/PrivacyInfo.xcprivacy
 notices=$package/Sources/OfflineSpeech/Resources/Notices
 work=$root/build/engines
 downloads=${STT_ENGINE_DOWNLOADS:-$work/downloads}
@@ -116,7 +117,7 @@ for arg in "$@"; do
   esac
 done
 
-for tool in curl shasum unzip xcodebuild lipo nm vtool; do
+for tool in curl shasum unzip xcodebuild lipo nm vtool codesign; do
   if ! command -v "$tool" > /dev/null; then
     echo "fetch-engines: needs $tool (install Xcode and its command line tools)" >&2
     exit 1
@@ -228,10 +229,12 @@ repackage() {
 
 pins="whisper.cpp $whisper_version $whisper_commit $whisper_zip $whisper_sha256
 sherpa-onnx $sherpa_version $sherpa_build_commit $sherpa_zip $sherpa_sha256
-onnxruntime $onnxruntime_version $onnxruntime_commit (static, inside SherpaOnnxC)"
+onnxruntime $onnxruntime_version $onnxruntime_commit (static, inside SherpaOnnxC)
+SherpaOnnxC PrivacyInfo.xcprivacy $(shasum -a 256 "$sherpa_privacy" | cut -d' ' -f1)"
 
-if [[ $force == 0 && -f $engines/PINS && $(cat "$engines/PINS") == "$pins" && -d $engines/whisper.xcframework &&
-  -d $engines/SherpaOnnxC.xcframework ]]; then
+if [[ $force == 0 && -f $engines/PINS && $(cat "$engines/PINS") == "$pins" && -d $engines/whisper.xcframework ]] &&
+  cmp -s "$sherpa_privacy" "$engines/SherpaOnnxC.xcframework/ios-arm64/SherpaOnnxC.framework/PrivacyInfo.xcprivacy" &&
+  cmp -s "$sherpa_privacy" "$engines/SherpaOnnxC.xcframework/ios-arm64_x86_64-simulator/SherpaOnnxC.framework/PrivacyInfo.xcprivacy"; then
   echo "fetch-engines: Engines/ is up to date (whisper.cpp $whisper_version, sherpa-onnx $sherpa_version)"
 else
   fetch "$whisper_url" "$whisper_zip" "$whisper_sha256"
@@ -246,6 +249,10 @@ else
   for id in ios-arm64 ios-arm64_x86_64-simulator; do
     check_file "$whisper_source/$id/whisper.framework/Headers/whisper.h" "$whisper_header_sha256"
     check_file "$sherpa_source/$id/SherpaOnnxC.framework/Headers/sherpa-onnx/c-api/c-api.h" "$sherpa_header_sha256"
+    # sherpa checks regular model files with stat; the containing app's manifest can't cover a dynamic library.
+    # The upstream slices are ad-hoc signed. Reseal the local packaging, not the pinned upstream ZIP.
+    cp "$sherpa_privacy" "$sherpa_source/$id/SherpaOnnxC.framework/PrivacyInfo.xcprivacy"
+    codesign --force --sign - --timestamp=none "$sherpa_source/$id/SherpaOnnxC.framework"
   done
 
   check_slice "$whisper_source/ios-arm64/whisper.framework/whisper" IOS arm64 "$whisper_symbols"

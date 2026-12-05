@@ -128,6 +128,10 @@ final class CatalogTests: XCTestCase {
         ])
         XCTAssertTrue(OfflineSpeechNotices.text.contains("MIT License"))
         XCTAssertTrue(OfflineSpeechNotices.text.contains("Apache License"))
+        let modelFile = try XCTUnwrap(OfflineSpeechNotices.files.first { $0.lastPathComponent == "models-NOTICE.txt" })
+        let modelNotice = try String(contentsOf: modelFile, encoding: .utf8)
+        XCTAssertTrue(modelNotice.contains("older .onnx weights remain non-commercial only"))
+        XCTAssertTrue(modelNotice.contains("Banafo/Kroko-ASR/blob/de5691bd6bc42533dd620fca38ee09edb96b8e29/README.md#L22"))
 
         let versions = DictationEngine.engineVersions
         // The v1.9.5 tag's commit; whisper.cpp's CI builds call themselves "-dev" (see scripts/fetch-engines.sh).

@@ -1,6 +1,6 @@
 import ActivityKit
 import AppIntents
-import DictationKit
+import DictationStatusKit
 import SwiftUI
 import WidgetKit
 

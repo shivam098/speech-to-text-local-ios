@@ -80,7 +80,7 @@ final class SampleTap: @unchecked Sendable {
 
         let rms = (sum / Float(chunk.count)).squareRoot()
         let level = Self.meterLevel(rms: rms)
-        let now = CACurrentMediaTime()
+        let now = ProcessInfo.processInfo.systemUptime
         let (target, report): (SampleBuffer?, Float?) = lock.withLock {
             peak = max(peak, level)
             guard now - lastLevelAt >= 0.1 else { return (buffer, nil) }

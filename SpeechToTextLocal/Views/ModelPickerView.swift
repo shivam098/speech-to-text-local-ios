@@ -35,7 +35,7 @@ struct ModelPickerView: View {
 
             Section {
                 LabeledContent("Engine", value: flow.engine.name)
-                Text("The models are part of the app: nothing is downloaded and nothing you say leaves this iPhone. In the app, the Hindi + English models use the GPU; the keyboard's dictations run while the app is in the background, where iOS allows only the CPU, so they're slower.")
+                Text("The models are part of the app: nothing is downloaded and dictation audio stays on this device. In the app, the Hindi + English models use the GPU; the keyboard's dictations run while the app is in the background, where iOS allows only the CPU, so they're slower.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

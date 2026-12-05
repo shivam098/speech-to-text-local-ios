@@ -1,9 +1,10 @@
+import DictationStatusKit
 import Foundation
 
 /// The App Group the app and the keyboard share: its settings, the flow session's files and History. A keyboard
 /// without Full Access can't open it, so everything the keyboard reads from here needs Full Access.
 public enum AppGroup {
-    public static let identifier = "group.com.speechtotextlocal.app"
+    public static let identifier = StatusLocation.group
     public static let appBundleIdentifier = "com.speechtotextlocal.app"
     public static let keyboardBundleIdentifier = "com.speechtotextlocal.app.keyboard"
     public static let urlScheme = "speechtotextlocal"
@@ -48,7 +49,7 @@ public struct FlowPaths: Sendable, Equatable {
     public var snapshot: URL { root.appendingPathComponent("Flow/snapshot.json") }
 
     /// App → Live Activity and Control Center control: the session with the microphone as it is (`DictationStatus`).
-    public var status: URL { root.appendingPathComponent("Flow/status.json") }
+    public var status: URL { root.appendingPathComponent(StatusLocation.relativePath) }
 
     public var history: URL { root.appendingPathComponent("History/history.tsv") }
 
@@ -58,7 +59,7 @@ public struct FlowPaths: Sendable, Equatable {
 
 /// Links into the app.
 public enum FlowURL {
-    /// Opened by the keyboard's "Start session" and by the Action button's shortcut: starts a flow session.
+    /// Starts a flow session from a user-invoked app link or shortcut.
     public static let startSession = URL(string: "\(AppGroup.urlScheme)://session/start")!
 
     /// Opens the onboarding guide.

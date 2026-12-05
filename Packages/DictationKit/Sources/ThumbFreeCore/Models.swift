@@ -106,8 +106,8 @@ public enum ModelCatalog {
         "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/84b478d541cdbf0c296a7ab5f1e20a6f8f998114"
     private static let krokoLive = "https://github.com/shivam098/thumbfree-mac/releases/download/models-kroko-en-live-1"
 
-    /// Kroko ASR English streaming Zipformer (Banafo, CC BY-SA 4.0) + Edge-Punct-Casing punctuation (Apache-2.0): words
-    /// appear as you say them.
+    /// Kroko ASR English streaming Zipformer (older Banafo ONNX weights, described as non-commercial only)
+    /// + independent Edge-Punct-Casing punctuation (Apache-2.0): words appear as you say them.
     public static let englishLive = ModelSpec(
         id: "en-kroko-live",
         label: "English, live (types as you speak)",

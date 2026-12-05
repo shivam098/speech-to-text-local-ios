@@ -1,10 +1,12 @@
 import DictationKit
 import SwiftUI
 
-/// The keyboard as Wispr Flow's: a big mic in the middle; while you speak, ✕, the level, the time and ✓, with the
-/// words as they're heard; space, delete, return and the language below.
+/// The letter keys are local to the keyboard. Voice is an additional mode backed by a user-started app session.
 struct KeyboardView: View {
     @ObservedObject var model: KeyboardModel
+    @State private var prefersTyping = false
+    @State private var shifted = false
+    @State private var symbols = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -14,6 +16,7 @@ struct KeyboardView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             bottomRow
+                .padding(.leading, 50) // The controller's persistent system input-mode button.
         }
         .padding(.horizontal, 6)
         .padding(.top, 6)
@@ -25,21 +28,23 @@ struct KeyboardView: View {
 
     private var topBar: some View {
         HStack(spacing: 8) {
-            Button(action: model.toggleLanguage) {
-                HStack(spacing: 4) {
-                    Image(systemName: "globe.asia.australia")
-                    Text(model.language.shortTitle)
-                        .fontWeight(.semibold)
+            if model.state != .needsFullAccess {
+                Button(action: model.toggleLanguage) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe.asia.australia")
+                        Text(model.language.shortTitle)
+                            .fontWeight(.semibold)
+                    }
+                    .font(.footnote)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(Capsule().fill(Keys.special))
                 }
-                .font(.footnote)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(Capsule().fill(Keys.special))
+                .buttonStyle(.plain)
+                .disabled(model.state.isDictating)
+                .accessibilityLabel("Language: \(model.language.title). Switch to \(model.language.toggled.title)")
+                .accessibilityIdentifier("kb.language")
             }
-            .buttonStyle(.plain)
-            .disabled(model.state.isDictating || model.state == .needsFullAccess)
-            .accessibilityLabel("Language: \(model.language.title). Switch to \(model.language.toggled.title)")
-            .accessibilityIdentifier("kb.language")
 
             Text(statusLine)
                 .font(.footnote)
@@ -49,29 +54,41 @@ struct KeyboardView: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityIdentifier("kb.status")
 
-            Button(action: model.toggleHistory) {
-                Image(systemName: model.showingHistory ? "xmark" : "clock.arrow.circlepath")
-                    .font(.footnote.weight(.semibold))
-                    .frame(width: 40, height: 30)
-                    .background(Capsule().fill(Keys.special))
+            if model.state == .ready {
+                Button(prefersTyping ? "Mic" : "ABC") {
+                    if model.showingHistory { model.toggleHistory() }
+                    prefersTyping.toggle()
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel(prefersTyping ? "Show dictation" : "Show character keys")
+                .accessibilityIdentifier("kb.mode")
             }
-            .buttonStyle(.plain)
-            .opacity(historyAvailable ? 1 : 0)
-            .disabled(!historyAvailable)
-            .accessibilityLabel(model.showingHistory ? "Close History" : "History")
-            .accessibilityIdentifier("kb.history")
 
-            Button(action: model.undo) {
-                Image(systemName: "arrow.uturn.backward")
-                    .font(.footnote.weight(.semibold))
-                    .frame(width: 44, height: 30)
-                    .background(Capsule().fill(Keys.special))
+            if historyAvailable {
+                Button(action: model.toggleHistory) {
+                    Image(systemName: model.showingHistory ? "xmark" : "clock.arrow.circlepath")
+                        .font(.footnote.weight(.semibold))
+                        .frame(width: 40, height: 30)
+                        .background(Capsule().fill(Keys.special))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.showingHistory ? "Close History" : "History")
+                .accessibilityIdentifier("kb.history")
             }
-            .buttonStyle(.plain)
-            .opacity(model.canUndo && !model.state.isDictating ? 1 : 0)
-            .disabled(!model.canUndo || model.state.isDictating)
-            .accessibilityLabel("Undo the last dictation")
-            .accessibilityIdentifier("kb.undo")
+
+            if model.state != .needsFullAccess {
+                Button(action: model.undo) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.footnote.weight(.semibold))
+                        .frame(width: 44, height: 30)
+                        .background(Capsule().fill(Keys.special))
+                }
+                .buttonStyle(.plain)
+                .opacity(model.canUndo && !model.state.isDictating ? 1 : 0)
+                .disabled(!model.canUndo || model.state.isDictating)
+                .accessibilityLabel("Undo the last dictation")
+                .accessibilityIdentifier("kb.undo")
+            }
         }
         .frame(height: 32)
     }
@@ -85,14 +102,14 @@ struct KeyboardView: View {
             return notice
         }
 
-        if let message = model.message {
+        if let message = model.message, model.state != .noSession {
             return message
         }
 
         switch model.state {
-        case .needsFullAccess: return "Full Access is off"
+        case .needsFullAccess: return "Type here. Full Access is only needed for voice."
         case .checking: return "Connecting to the app…"
-        case .noSession: return "No session"
+        case .noSession: return "For voice, start a session in the app or with its control."
         case .sessionStarting: return model.snapshot?.message ?? "Starting the session…"
         case .ready:
             if let message = model.snapshot?.message {
@@ -152,40 +169,15 @@ struct KeyboardView: View {
 
     @ViewBuilder private var stateView: some View {
         switch model.state {
-        case .needsFullAccess:
-            VStack(spacing: 6) {
-                Text("Allow Full Access to dictate")
-                    .font(.headline)
-                Text("Settings › General › Keyboard › Keyboards › Speech To Text Local › Allow Full Access. The app listens; the keyboard needs Full Access to talk to it.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(.horizontal, 12)
-            .accessibilityIdentifier("kb.fullAccess")
+        case .needsFullAccess, .noSession:
+            typingPanel
+        case .ready where prefersTyping:
+            typingPanel
 
         case .checking, .sessionStarting:
             VStack(spacing: 8) {
                 pendingChip
                 ProgressView()
-            }
-
-        case .noSession:
-            VStack(spacing: 8) {
-                pendingChip
-                Button(action: model.startSessionTapped) {
-                    Label("Start session", systemImage: "mic.badge.plus")
-                        .font(.headline)
-                        .padding(.horizontal, 22)
-                        .frame(height: 48)
-                        .background(Capsule().fill(Color.accentColor))
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("kb.startSession")
-                Text("Opens the app to turn the microphone on. Then swipe back here.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
 
         case .ready:
@@ -324,6 +316,59 @@ struct KeyboardView: View {
 
     // MARK: Bottom
 
+    private var typingPanel: some View {
+        VStack(spacing: 4) {
+            pendingChip
+            characterKeys
+        }
+    }
+
+    private var characterKeys: some View {
+        let rows = symbols ? ["1234567890", "-/:;()$&@", ".,?!'\"#"] : ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+        return VStack(spacing: 4) {
+            ForEach(rows.indices, id: \.self) { row in
+                HStack(spacing: 3) {
+                    if row == 2 {
+                        if !symbols {
+                            Button {
+                                shifted.toggle()
+                            } label: {
+                                Image(systemName: shifted ? "shift.fill" : "shift")
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .background(RoundedRectangle(cornerRadius: 5).fill(Keys.special))
+                            }
+                            .accessibilityLabel("Shift")
+                            .accessibilityIdentifier("kb.shift")
+                        }
+                        Button {
+                            symbols.toggle()
+                            shifted = false
+                        } label: {
+                            Text(symbols ? "ABC" : "123")
+                                .font(.subheadline)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(Keys.special))
+                        }
+                        .accessibilityIdentifier("kb.symbols")
+                    }
+                    ForEach(Array(rows[row]).map(String.init), id: \.self) { key in
+                        let text = shifted ? key.uppercased() : key
+                        Button {
+                            model.typeKey(text)
+                            shifted = false
+                        } label: {
+                            Text(text)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(Keys.key))
+                        }
+                        .accessibilityIdentifier("kb.key.\(key)")
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
     @ViewBuilder private var bottomRow: some View {
         if model.state.isDictating {
             Text("Keep talking — tap ✓ to insert, ✕ to cancel")
@@ -332,17 +377,6 @@ struct KeyboardView: View {
                 .frame(height: 42)
         } else {
             HStack(spacing: 6) {
-                if model.needsGlobeKey {
-                    Button(action: model.nextKeyboard) {
-                        Image(systemName: "globe")
-                            .frame(width: 44, height: 42)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Keys.special))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Next keyboard")
-                    .accessibilityIdentifier("kb.globe")
-                }
-
                 Button(action: model.space) {
                     Text("space")
                         .frame(maxWidth: .infinity)

@@ -130,16 +130,11 @@ enum Files {
         return "/" + parts.joined(separator: "/")
     }
 
-    /// The size and last-write time of a file (not a folder), or nil if there's no such file.
-    static func info(_ path: String) -> (bytes: Int64, writeTicks: Int64)? {
+    /// Validate model assets by file type and byte count; no timestamp is needed.
+    static func regularFileSize(_ path: String) -> Int64? {
         var status = stat()
         // S_IFMT and S_IFREG: the file-type bits, and a regular file.
         guard stat(path, &status) == 0, status.st_mode & 0o170000 == 0o100000 else { return nil }
-        return (Int64(status.st_size), ticks(status.st_mtimespec))
-    }
-
-    /// .NET ticks (100 ns since 0001-01-01), the unit of the C# index's times: the index file is the same on Windows.
-    static func ticks(_ time: timespec) -> Int64 {
-        621_355_968_000_000_000 + Int64(time.tv_sec) * 10_000_000 + Int64(time.tv_nsec) / 100
+        return Int64(status.st_size)
     }
 }

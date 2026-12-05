@@ -96,7 +96,7 @@ struct SettingsView: View {
                 } header: {
                     Text("History")
                 } footer: {
-                    Text("Dictations are kept on this iPhone for 30 days. Turning this off deletes History.")
+                    Text("Dictations are kept on this device for 30 days. Turning this off deletes History.")
                 }
 
                 Section {
@@ -112,7 +112,7 @@ struct SettingsView: View {
                     LabeledContent("Test audio", value: AudioPipeline.testAudioURL?.lastPathComponent ?? "Off (microphone)")
                     #endif
                 } footer: {
-                    Text("Speech is turned into text on this iPhone. Nothing is sent anywhere.")
+                    Text("Speech is turned into text on this device. Dictation does not send your audio to a server.")
                 }
             }
             .navigationTitle("Settings")

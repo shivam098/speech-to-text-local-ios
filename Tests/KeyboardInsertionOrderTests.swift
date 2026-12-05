@@ -4,6 +4,73 @@ import XCTest
 
 @MainActor
 final class KeyboardInsertionOrderTests: XCTestCase {
+    func testTypingAndEditingWithoutFullAccessNeverOpensSharedState() {
+        let host = Field()
+        host.hasFullAccess = false
+        host.before = ""
+        host.after = ""
+        let keyboard = KeyboardModel(mailbox: {
+            XCTFail("Denied keyboard opened the mailbox")
+            return FlowMailbox(paths: FlowPaths(root: .cachesDirectory))
+        }(), store: {
+            XCTFail("Denied keyboard opened settings")
+            return SettingsStore(defaults: .standard)
+        }())
+        keyboard.attach(host)
+        defer { keyboard.detach(host) }
+        for key in ["H", "i", "!"] { keyboard.typeKey(key) }
+        keyboard.deleteDown()
+        keyboard.deleteUp()
+        keyboard.space()
+        keyboard.typeKey("2")
+        keyboard.returnKey()
+        keyboard.toggleHistory()
+        keyboard.toggleLanguage()
+        keyboard.micTapped()
+        XCTAssertEqual(host.before, "Hi 2\n")
+        XCTAssertEqual(keyboard.state, .needsFullAccess)
+        XCTAssertFalse(keyboard.showingHistory)
+        XCTAssertNil(keyboard.snapshot)
+    }
+
+    func testGlobeIsMountedOutsideModeContentWithSystemTapAndHoldHandler() throws {
+        let controller = KeyboardViewController()
+        controller.loadViewIfNeeded()
+        let globe = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UIButton }.first {
+            $0.accessibilityIdentifier == "kb.globe"
+        })
+        let selector = NSStringFromSelector(#selector(UIInputViewController.handleInputModeList(from:with:)))
+        for event: UIControl.Event in [.touchDown, .touchDragInside, .touchUpInside] {
+            XCTAssertTrue(globe.actions(forTarget: controller, forControlEvent: event)?.contains(selector) == true)
+        }
+        XCTAssertTrue(globe.isEnabled && !globe.isHidden)
+    }
+
+    func testRevocationClearsVoiceOffersAndKeepsTypingInTheSameField() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = URL.cachesDirectory.appendingPathComponent(suite)
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        let keyboard = KeyboardModel(mailbox: mailbox, store: SettingsStore(defaults: defaults))
+        let host = Field()
+        defer {
+            keyboard.detach(host)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let result = DictationResult(requestID: UUID(), outcome: .text, text: "Private", hostID: host.hostID, finishedAt: Date())
+        try mailbox.writeSnapshot(FlowSnapshot(phase: .off, heartbeat: Date(), results: [result]))
+        keyboard.attach(host)
+        XCTAssertEqual(keyboard.pendingInsert?.requestID, result.requestID)
+        host.hasFullAccess = false
+        keyboard.textChanged(host)
+        XCTAssertEqual(keyboard.state, .needsFullAccess)
+        XCTAssertNil(keyboard.pendingInsert)
+        XCTAssertNil(keyboard.snapshot)
+        keyboard.typeKey("!")
+        XCTAssertEqual(host.before, "Keep.!")
+    }
+
     func testCaretMoveCannotConfirmAutomaticDelivery() async throws {
         try await checkDelivery(automatic: true)
     }
@@ -113,8 +180,7 @@ final class KeyboardInsertionOrderTests: XCTestCase {
         let documentIdentifier = UUID()
         var hostID: String? { documentIdentifier.uuidString }
         var textDocumentProxy: UITextDocumentProxy { self }
-        let hasFullAccess = true
-        let needsInputModeSwitchKey = false
+        var hasFullAccess = true
         var before = "Keep."
         var after = " Word."
         var attempts: [String] = []
@@ -134,7 +200,5 @@ final class KeyboardInsertionOrderTests: XCTestCase {
         func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
         func unmarkText() {}
         func adjustTextPosition(byCharacterOffset offset: Int) {}
-        func advanceToNextInputMode() {}
-        func openApp(_ url: URL) -> Bool { false }
     }
 }

@@ -13,7 +13,7 @@ public enum FlowEndReason: String, Codable, Sendable {
 }
 
 public enum FlowEvent: Equatable, Sendable {
-    /// Turn the session on (the app's button, the keyboard's "Start session" link, the intent).
+    /// Turn the session on (the app's button, a user-invoked link or intent).
     case startSession(now: Date)
     /// The microphone is on for start attempt `attempt` (`FlowEffect.prepareSession`): the session can take dictations.
     case sessionReady(attempt: Int, now: Date)

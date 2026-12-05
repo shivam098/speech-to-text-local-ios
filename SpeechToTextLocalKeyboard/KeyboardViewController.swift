@@ -22,6 +22,24 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         ])
         hosting.didMove(toParent: self)
         self.hosting = hosting
+        // Outside the state-dependent SwiftUI content: reachable even during recording, finishing or History.
+        let globe = InputModeButton(type: .system)
+        globe.inputController = self
+        globe.setImage(UIImage(systemName: "globe"), for: .normal)
+        globe.tintColor = .label
+        globe.backgroundColor = .tertiarySystemFill
+        globe.layer.cornerRadius = 6
+        globe.accessibilityLabel = "Next keyboard"
+        globe.accessibilityIdentifier = "kb.globe"
+        globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+        globe.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(globe)
+        NSLayoutConstraint.activate([
+            globe.leadingAnchor.constraint(equalTo: hosting.view.leadingAnchor, constant: 6),
+            globe.bottomAnchor.constraint(equalTo: hosting.view.bottomAnchor, constant: -4),
+            globe.widthAnchor.constraint(equalToConstant: 44),
+            globe.heightAnchor.constraint(equalToConstant: 42),
+        ])
         let height = view.heightAnchor.constraint(equalToConstant: 262)
         height.priority = UILayoutPriority(999)
         height.isActive = true
@@ -55,23 +73,14 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         return (value?.takeUnretainedValue() as? NSUUID)?.uuidString
     }
 
-    /// Opens the app (to start a flow session). Keyboards may not call `UIApplication.open` directly; the application
-    /// object is found up the responder chain and asked by selector, as other voice keyboards do.
-    @discardableResult
-    func openApp(_ url: URL) -> Bool {
-        let selector = NSSelectorFromString("openURL:options:completionHandler:")
-        var responder: UIResponder? = self
-        while let current = responder {
-            if current is UIApplication, current.responds(to: selector) {
-                typealias Open = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
-                let open = unsafeBitCast(current.method(for: selector), to: Open.self)
-                open(current, selector, url as NSURL, NSDictionary(), nil)
-                return true
-            }
+}
 
-            responder = current.next
-        }
+private final class InputModeButton: UIButton {
+    weak var inputController: UIInputViewController?
 
-        return false
+    override func accessibilityActivate() -> Bool {
+        guard let inputController else { return false }
+        inputController.advanceToNextInputMode()
+        return true
     }
 }

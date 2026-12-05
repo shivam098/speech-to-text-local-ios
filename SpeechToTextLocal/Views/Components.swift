@@ -5,14 +5,8 @@ import UIKit
 
 /// Whether the keyboard is set up, as far as the app can tell.
 enum KeyboardSetup {
-    /// The keyboard was added in Settings (iOS lists the active keyboards in the global defaults).
-    static var isAdded: Bool {
-        let keyboards = UserDefaults.standard.object(forKey: "AppleKeyboards") as? [String] ?? []
-        return keyboards.contains(AppGroup.keyboardBundleIdentifier)
-    }
-
-    /// The keyboard has been shown with Full Access (it notes that in the App Group, which needs Full Access).
-    static var hasFullAccess: Bool { SettingsStore.shared.keyboardHasFullAccess }
+    /// Evidence of a previous successful connection, not a query of current system keyboard settings.
+    static var hasConnected: Bool { SettingsStore.shared.keyboardHasFullAccess }
 
     static func openSettings() {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }

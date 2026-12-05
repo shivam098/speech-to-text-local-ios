@@ -1,10 +1,11 @@
-# Public iOS distribution audit — 2026-12-05
+# Public iOS distribution audit — updated 2026-12-06
 
-**Hold submission.** The icon and acknowledgements are packaged. The unsigned Release app contains all five speech
-profiles and Silero VAD. The keyboard's Full Access dependency and containing-app launch need a product decision;
-the model licenses need a distribution decision. A successful build settles neither.
+**Hold submission.** The keyboard now types without Full Access and no longer launches its container. The unsigned
+Release archive retains iPhone, iPad, all five profiles and Silero VAD. Banafo expressly describes the bundled
+older Kroko ONNX weights as **non-commercial only**. No App Store redistribution clearance has been established.
+Neither tests nor an archive establish signed provisioning, App Privacy answers or App Review acceptance.
 
-Base: `28c8cc2ee9dccc55093a449ca5638a344c09b949`. No model, entitlement, device family or keyboard behavior changed.
+Original packaging audit base: `28c8cc2`. Keyboard review work: isolated checkout based on `42fb0ba`.
 
 ## What the app would distribute
 
@@ -17,13 +18,16 @@ A matching hash identifies the bytes, not a license grant.
 |---|---|---|
 | `en-parakeet-110m` · 4 files | [NVIDIA 110M card](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/blob/431a349f3051ab85c22b9b7a2741b5fe77065665/README.md) specifies **CC BY 4.0**. [Mirror notice](https://github.com/shivam098/thumbfree-mac/releases/download/models-parakeet-110m-1/NOTICE.txt) identifies the k2-fsa ONNX/int8 TDT-head export and NVIDIA copyright. | Commercial sharing permitted subject to attribution, license link, change indication and no added restrictions. Preserve the export credit. |
 | `en-parakeet-0.6b` · 4 files | [NVIDIA v2 card](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2/blob/c00e38779b028d48624b08ab3d9909952db43901/README.md) explicitly allows commercial/non-commercial use under **CC BY 4.0**. [Exact int8 export](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/blob/84b478d541cdbf0c296a7ab5f1e20a6f8f998114/README.md) credits NVIDIA and sherpa-onnx. | Same conditions. The exporter's Apache software license does not relicense the weights. |
-| `en-kroko-live` · 6 files | [Mirror notice](https://github.com/shivam098/thumbfree-mac/releases/download/models-kroko-en-live-1/NOTICE.txt) names the 2025-08-06 Banafo community model, **CC BY-SA 4.0**. All four ASR digests also match the [sherpa rehost](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06/tree/572aaf4e2e0c603c3fc2a574d096e755a178faa1), whose README points to Banafo. The two punctuation files are separately attributed to [frankyoujian/Edge-Punct-Casing](https://huggingface.co/frankyoujian/Edge-Punct-Casing/blob/bde453bde24b544f38ffdd56398bfadcd22ce935/README.md), **Apache-2.0**, renamed without content changes. | [Banafo's card](https://huggingface.co/Banafo/Kroko-ASR/blob/d45212aeb212dd66083dd22710c9954f40ff8cc1/README.md) says community = CC-BY-SA and distinguishes commercial/OEM models. Its metadata says `license: other`, `license_name: test`; the [linked LICENSE](https://huggingface.co/Banafo/Kroko-ASR/blob/d45212aeb212dd66083dd22710c9954f40ff8cc1/LICENSE) is empty. The mirror supplies the version number, not a signed OEM grant. Confirm coverage of these exact weights and Store delivery with the rights holder if the evidence is insufficient. |
+| `en-kroko-live` · 6 files | The archived encoder/decoder/joiner ONNX and tokens match all four `en_` entries in [Banafo's original tree](https://huggingface.co/Banafo/Kroko-ASR/tree/de5691bd6bc42533dd620fca38ee09edb96b8e29) by size and SHA-256. [Banafo's README, line 22](https://huggingface.co/Banafo/Kroko-ASR/blob/de5691bd6bc42533dd620fca38ee09edb96b8e29/README.md#L22) expressly distinguishes its newer CC BY-SA `.data` models from the older **non-commercial-only `.onnx`**. | The [downstream mirror's CC BY-SA claim](https://github.com/shivam098/thumbfree-mac/releases/download/models-kroko-en-live-1/NOTICE.txt) and the [2025-08-06 sherpa rehost](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06/tree/572aaf4e2e0c603c3fc2a574d096e755a178faa1) do **not** relicense these files. No App Store redistribution clearance established. The two [Edge-Punct-Casing punctuation files](https://huggingface.co/frankyoujian/Edge-Punct-Casing/blob/bde453bde24b544f38ffdd56398bfadcd22ce935/README.md) are separate, Apache-2.0, and renamed without changing content. |
 | `hinglish-swift` · 1 file | [Oriserve Swift card](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Swift/blob/cd0d4d013062d542569135460a79025337df1982/README.md) declares **Apache-2.0**. [Release](https://github.com/shivam098/windows-voice-assistant/releases/tag/models-hinglish-swift-1): Whisper-base fine-tune, converted to ggml/q8_0, not retrained. | Commercial redistribution subject to Apache notice/license and modification requirements; retain the OpenAI MIT notice for the bundled Whisper assets. Both license texts from the release are present in the app. |
 | `hinglish-apex` · 1 file | [Oriserve Apex card](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Apex/blob/f3214eed20b4e4d4144e739982d911f87b9cb223/README.md) declares **Apache-2.0**. [Release](https://github.com/shivam098/windows-voice-assistant/releases/tag/models-hinglish-apex-1): Whisper-large-v3-turbo fine-tune, converted to ggml/q8_0, not retrained. | Same obligations; the Apex release independently supplies the Apache and OpenAI MIT texts, both present in the app. |
 
 **Common asset:** `ggml-silero-v6.2.0.bin` (885,098 bytes). The [ggml VAD release files](https://huggingface.co/ggml-org/whisper-vad/tree/9ffd54a1e1ee413ddf265af9913beaf518d1639b) identify the exact digest even though the download URL uses `main`. The text of [Silero's v6.2 MIT license](https://github.com/snakers4/silero-vad/blob/be95df9152c0d7618fa1edfeb296fc3dae32376f/LICENSE), including its copyright notice, is in the app.
 
-**Publisher decision:** [CC BY](https://creativecommons.org/licenses/by/4.0/) and [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/) both allow commercial sharing, but prohibit imposing terms or effective technological measures that restrict recipients' licensed rights. ShareAlike also applies when *adapted material* is shared; it is not evidence that every file in an app is an adaptation. Check the actual Store terms, EULA and delivery protections for the models. Attribution or an alternative download URL alone is not a determination that those terms are met. Document the assessment or obtain explicit Store distribution rights for the exact assets; otherwise hold. No alternate models are assumed.
+**Publisher gate:** Obtain authorization covering the exact bundled Kroko weights and intended Store delivery;
+do not infer it from a rehost, attribution, a free price or the later `.data` model. For the separate CC BY Parakeet
+models, assess the Store terms, EULA and delivery protections against the license's restriction on additional terms
+or technological measures. No rights determination, model substitution or profile removal was made here.
 
 ## Software notices in the shipping artifact
 
@@ -36,7 +40,9 @@ independently generated inventory of the iOS binary. Retain the notices and ensu
 
 [`OfflineSpeech/Package.swift`](../Packages/OfflineSpeech/Package.swift) copies `Resources/Notices`. All three
 files were byte-identical in `SpeechToTextLocal.app/OfflineSpeech_OfflineSpeech.bundle/Notices/` and the package:
-`whisper-NOTICE.txt` (1,712 bytes), `SherpaOnnxC-NOTICE.txt` (382,807), `models-NOTICE.txt` (5,969).
+`whisper-NOTICE.txt`, `SherpaOnnxC-NOTICE.txt`, and the corrected `models-NOTICE.txt`. The model notice is a
+checked-in SwiftPM copy resource, not generated by `fetch-engines.sh --notices` (that generates the engine notices).
+The rearchived model notice is 6,418 bytes, SHA-256 `30ec63d3458c889c7427d9668e08e28f533e5cad3e153f6da3795f0f01b6cdab`.
 Settings → Acknowledgements uses `OfflineSpeechEngine.notices` → `OfflineSpeechNotices.text`; no network needed.
 The model notice now distinguishes the two Kroko components and credits the exports. The full Apache text in the
 sherpa notice and OpenAI MIT text in the model notice match both Oriserve releases (ignoring boundary whitespace
@@ -45,49 +51,89 @@ and line endings). Neither extension embeds models or engine frameworks.
 Separately, [`DictationKit/Package.swift`](../Packages/DictationKit/Package.swift) identifies its vendored
 `ThumbFreeCore` source as `shivam098/thumbfree-mac` at `2da48f5`. The engine notices are not an app-wide license.
 
-## Keyboard: two separate review issues
+## Keyboard review behavior
 
 [Apple §4.4.1](https://developer.apple.com/app-store/review/guidelines/#extensions) requires keyboard input,
 progression to the next keyboard, and functionality “without full network access and without requiring full access.”
 It also says keyboards must not “Launch other apps besides Settings.”
 
-- With Full Access **off**, [`KeyboardModel.attach`](../SpeechToTextLocalKeyboard/KeyboardModel.swift) skips the snapshot/observer/poll setup, and
-  [`KeyboardFlowMachine.handle(.appeared)`](../Packages/DictationKit/Sources/DictationKit/KeyboardFlowMachine.swift) returns no effects and sets `.needsFullAccess`. [`KeyboardView.stateView`](../SpeechToTextLocalKeyboard/KeyboardView.swift)
-  shows instructions instead of a mic. Language and History aren't available in the normal denied state.
-  The bottom row is **not** disabled: space and return insert whitespace through `textDocumentProxy`, delete edits
-  the field, and the globe calls `advanceToNextInputMode()` when iOS asks the extension to supply it. There are
-  no character keys for typing a word. This is limited input, not a demonstrated useful standalone keyboard.
-- Even with Full Access **on**, “Start session” in the keyboard emits `.openApp(FlowURL.startSession)`.
-  [`KeyboardViewController.openApp`](../SpeechToTextLocalKeyboard/KeyboardViewController.swift) walks the responder chain and calls `UIApplication`'s open selector for
-  `speechtotextlocal://session/start`. That is the containing app, **not Settings**. Also check the globe while
-  dictating: `KeyboardView.bottomRow` replaces the whole row with a hint in that state.
+- Full Access **off**: type letters, shift, numbers, punctuation, space, delete and return. Keystrokes go directly
+  into the host via `textDocumentProxy`; shared settings, mailbox and History are not opened for ordinary typing.
+- Full Access **on**, no session: the same keys work. For offline voice open the app yourself, tap **Start session**
+  (or use the **Dictation session** control), return to the field and tap the mic. The extension cannot open the app
+  from either the view or its state machine. App Shortcuts and the control retain their own user-initiated paths.
+- A persistent [UIKit globe](../SpeechToTextLocalKeyboard/KeyboardViewController.swift), outside the changing
+  voice/typing/History views, handles **all touch events** with `handleInputModeList(from:with:)`: tap to advance,
+  hold/swipe for the system picker. VoiceOver activation calls `advanceToNextInputMode()`.
+- Setup reports a **prior** successful group connection, not current keyboard installation or grant status.
+  The app no longer probes `AppleKeyboards` or enumerates active input methods.
 
-**Choose:** retain the extension and design meaningful on-device input with Full Access denied, keep the required
-switcher available, and replace the keyboard-triggered app launch with instructions to start the session manually
-from the app or its control. Otherwise choose a container-app-only Store product or defer submission. Merely changing
-`RequestsOpenAccess` or the permission text doesn't solve these issues. Re-test on a device with Full Access off/on
-and networking off. The container's dictation pad is an alternative for users, not keyboard-extension functionality.
+## Required-reason APIs in the shipped bundles
 
-## Icon, verification and remaining packaging decisions
+[Apple's rules](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api)
+apply per executable/dynamic library. These manifests describe API reasons, **not** a publisher's App Privacy form.
+
+| Bundle | Declared category / reason | Source and purpose |
+|---|---|---|
+| App | UserDefaults `CA92.1`, `1C8F.1` | `DictationPadView`/`HistoryView` use app-only `@AppStorage("padText")`; `SettingsStore.shared` uses the team's App Group suite, falling back only to its own defaults. |
+| App | FileTimestamp `C617.1`; SystemBootTime `35F9.1` | `SpeechModel.hasFile` → `Files.regularFileSize` checks regular-file type/size of bundled models via `stat`, not modification dates. `AudioPipeline` uses system uptime for the 100 ms meter interval, and `WhisperRecognizer` measures decode duration. Neither leaves the device. |
+| Keyboard | UserDefaults `1C8F.1`, `CA92.1` | `KeyboardModel` lazily opens `SettingsStore.shared` only for Full Access voice/settings/history coordination; its group suite and private fallback are the only defaults domains. |
+| Widget | Empty required-reason list | `DictationStatusKit` reads only the team's `Flow/status.json`, not defaults. The widget no longer links the rest of `DictationKit`; the archived executable has no `NSUserDefaults`/`CFPreferences` import. |
+| `SherpaOnnxC.framework` | FileTimestamp `C617.1` | The [pinned `FileExists`](https://github.com/k2-fsa/sherpa-onnx/blob/222e0d61637abd1bcd55d634fc6ad847ed599146/sherpa-onnx/csrc/file-utils.cc#L43-L51) checks regular files via `stat`. The framework imports `stat`/`fstat`; the app supplies bundled model/token paths. `fetch-engines.sh` adds the framework's own manifest to both local slices and reseals them ad hoc. |
+
+No disk-space, active-keyboard, tracking, global-defaults or vendor-purpose reason was invented. The pinned
+`whisper.framework` has no listed direct required-reason import in the checked arm64 slice. Re-audit on SDK updates.
+
+## Archive verification
 
 - The original iOS `AppIcon.appiconset/Contents.json` had a universal slot with no filename. `AppIcon.png` uses
   the same project's Mac `Design/AppIcon.svg` at commit `02d361a14f3834d1666a1a8a51e6a8a7bf4c0b83`
   (`speech-to-text-local-mac`, blob `b306acb135e11b3cd291af192a668b7f790bb4ff`). Only the tile background was
   extended to the canvas and its Mac inset rim omitted; the speech bubble, waveform, text and colors are unchanged.
   RGB PNG, no alpha, 1024×1024, SHA-256 `0918476307f84d534844cf19ed9edeaa8e444a4a87d17f1b4234dbf0745e5c86`.
-- Reused the validated engines/cache via local APFS copy-on-write clones, not writable links to the trial.
-  XcodeGen + Xcode **27.2 (27B52)**, Release `generic/platform=iOS`, `CODE_SIGNING_ALLOWED=NO`,
-  `CODE_SIGNING_REQUIRED=NO`, default `STT_MODEL_SET=all`: **build succeeded**. `assetutil --info` on the app's
-  `Assets.car` showed opaque 1024×1024 `AppIcon` renditions for phone **and** pad, with both primary icon entries in
-  the compiled plist. All model digests were checked in the resulting app, not just the cache.
-- Focused unsigned `DictationKitTests.KeyboardFlowMachineTests`:
-  `testWithoutFullAccessItOnlyExplains` and `testNoSessionOffersToStartOneInTheApp` both passed. These exercise
-  the state machine, not a keyboard running inside another app. No phone install, archive, signing or Store validation.
-- The Release build still warns about iPad orientations: device families `[1, 2]`, portrait only, no iPad override.
-  Decide whether to support/test all iPad orientations or deliberately change the supported product; neither was
-  silently changed. The keyboard also logs skipped App Intents metadata extraction (no AppIntents dependency).
-- No `PrivacyInfo.xcprivacy` was present anywhere in the built app. Review [Apple's required-reason API rules](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api)
-  per target: [`AppGroup.swift`](../Packages/DictationKit/Sources/DictationKit/AppGroup.swift) uses a shared `UserDefaults` suite, while [`Components.swift`](../SpeechToTextLocal/Views/Components.swift)
-  reads the system `AppleKeyboards` key. Don't claim all accesses are to the app's own settings. Confirm allowed
-  uses or change the code, supply accurate manifests and App Privacy answers, then validate the final distribution
-  artifact. No privacy, rights or export declarations have been made here.
+- Xcode **27.2 (27B52)**: `archive -scheme SpeechToTextLocal -configuration Release -destination
+  generic/platform=iOS CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO`, default `STT_MODEL_SET=all`.
+  The `.xcarchive`'s app matched the manifest for **all 17 files / 1,833,313,849 bytes**, with **no extra model
+  files**. All three notices matched their sources byte-for-byte, and both native arm64 `__TEXT,__text` sections
+  matched the pinned upstream ZIPs. No models or frameworks in either extension.
+- Verified four archive privacy manifests; both primary icon entries; families `[1,2]` on all three products;
+  phone portrait and all four iPad orientations; microphone description, background audio, Live Activities,
+  keyboard `RequestsOpenAccess` and absence of the app-opening selector in the archived keyboard.
+- Actual simulator Mach-O entitlement sections matched the three target declarations: the same App Group in all;
+  increased memory in the app only. **Not distribution-signing evidence:** the archived app/appexes are unsigned,
+  have no embedded profiles, and no matching capability-complete local profiles were found. A signed archive and
+  export with matching profiles must be verified before upload.
+- Local evidence (ignored): `.build/store-review/DictationReview.xcarchive`, `ArchiveEvidence.json`,
+  `DictationReview.log`, and simulator `.xcresult` bundles in that directory.
+
+### Simulator evidence and limitations
+
+- Dedicated iOS 26.5 iPhone 17 Pro: `FinalHost` 5/5, full `FinalApp` 51/51; `FinalAppUI` 3/3 for the real
+  app's dictation pad, clipboard and acknowledgements with synthetic speech; full `FinalEngines` 47/47 with
+  `OFFLINE_SPEECH_REQUIRE_MODELS=1` (real-model recognition, all five profiles). Dedicated iPad Air 11″ (M4):
+  `FinalReducer` 28/28, full `FinalShared` 211/211, `Pad` 1/1 across all four orientations. Targeted suites overlap
+  the full suites and are **not** extra distinct tests. After the notice-only correction, `CorrectedNotice` 1/1
+  verified the actual SwiftPM resource, and the fresh Release archive was checked again.
+- First-party UI fixture `KeyboardKeysUI` tapped the production SwiftUI shift, letters, space, number, punctuation,
+  delete and return to type `Hi 2` and a newline; it exercised denied access, granted/no session, and then a
+  simulated user-started session. It supplies its own document proxy. The controller test verifies the native
+  globe's persistent placement and UIKit target/actions, not an actual system input-mode transition.
+- The system-app E2E uses a fresh, account-free iPhone 17 Pro simulator, normal Settings dialogs and synthetic
+  WAVs with real offline decoding. No microphone pregrant or real microphone/contacts are needed. The keyboard
+  typed `Hi 2` into a simulator Contacts field with Full Access **off**, switched input modes with its own globe,
+  and dictated with Full Access **on** after the user started the app session. The simulator Lock Screen control
+  and Live Activity started and ended the session. **17 passed, 0 failed, 1 skipped** (`e2e/Verified.xcresult`):
+  all five profiles transcribed in both the app and external keyboard. `test9AppShortcuts` verified the three
+  shortcuts were listed, but iOS displayed “Unable to run App Shortcut” for the non-team-signed build. Running
+  them requires a signed device check. These are simulator tests, not physical-device evidence.
+- `.build/store-review/screenshots-final/` contains four native, unedited portrait XCTest candidates:
+  `iPhone17ProMax-{dictation-pad,offline-models}.png` (**1320 × 2868**) and
+  `iPadPro13-{dictation-pad,offline-models}.png` (**2064 × 2752**), matching the
+  [large iPhone and 13-inch iPad slots](https://developer.apple.com/help/app-store-connect/reference/screenshot-specifications/).
+  Both are the actual app UI. A synthetic project-note WAV produced the pad text; the model picker shows the five
+  shipped profiles. Both screens passed their UI assertions on each simulator. `ScreenshotEvidence.json` records
+  their sources, dimensions and hashes. The older 1206 × 2622 screenshots are QA only. No final artwork or upload.
+
+**Remaining release gates:** signed physical-device Full Access off/on, networking off, globe tap/hold during
+recording, real microphone, background/lock-screen control and accurate-model memory; distribution signing and
+validation; publisher's rights decision for the exact models, App Privacy/export answers and App Review. No upload.

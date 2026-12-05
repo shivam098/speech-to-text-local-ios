@@ -180,11 +180,7 @@ struct ModelSpec: Sendable {
     static func hasFile(_ path: String, in directory: URL) -> Bool {
         guard let file = byPath[path] else { return false }
         let url = directory.appendingPathComponent(path)
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber else {
-            return false
-        }
-
-        return size.int64Value == file.bytes
+        return Files.regularFileSize(url.path) == file.bytes
     }
 
     private static let thumbfree = "https://github.com/shivam098/thumbfree-mac/releases/download"

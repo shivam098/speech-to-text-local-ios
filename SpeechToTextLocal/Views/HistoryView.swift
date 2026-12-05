@@ -2,7 +2,7 @@ import DictationKit
 import SwiftUI
 import UIKit
 
-/// Every dictation kept on this iPhone for 30 days (when "Keep history" is on): search, copy, share, use again.
+/// Every dictation kept on this device for 30 days (when "Keep history" is on): search, copy, share, use again.
 /// The keyboard's clock key types any of them again where the cursor is.
 struct HistoryView: View {
     @EnvironmentObject private var flow: FlowController
@@ -72,7 +72,7 @@ struct HistoryView: View {
                     Section {
                         EmptyView()
                     } footer: {
-                        Text("Kept on this iPhone for 30 days. To type one again in another app, tap the clock key on the Speech To Text Local keyboard.")
+                        Text("Kept on this device for 30 days. To type one again in another app, tap the clock key on the Speech To Text Local keyboard.")
                     }
                 }
             }

@@ -7,8 +7,7 @@ import SwiftUI
 struct OnboardingView: View {
     @EnvironmentObject private var flow: FlowController
     @Environment(\.scenePhase) private var scenePhase
-    @State private var keyboardAdded = KeyboardSetup.isAdded
-    @State private var fullAccess = KeyboardSetup.hasFullAccess
+    @State private var hasConnected = KeyboardSetup.hasConnected
     let onDone: () -> Void
 
     var body: some View {
@@ -17,7 +16,7 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     header
                     stepCard(
-                        number: 1, title: "Add the keyboard", done: keyboardAdded,
+                        number: 1, title: "Add the keyboard", done: hasConnected,
                         text: "Settings › General › Keyboard › Keyboards › Add New Keyboard… › Speech To Text Local. (Or Settings › Apps › Speech To Text Local › Keyboards.)",
                         id: "onboarding.keyboard"
                     ) {
@@ -26,11 +25,14 @@ struct OnboardingView: View {
                     }
 
                     stepCard(
-                        number: 2, title: "Allow Full Access", done: fullAccess,
-                        text: "iOS doesn't let keyboards use the microphone, so this app listens and the keyboard asks it for the text. The keyboard needs Full Access to reach the app. Everything stays on this iPhone: no account, no internet.",
+                        number: 2, title: "Optional: connect voice features", done: hasConnected,
+                        text: "You can type without Full Access. For offline voice and History, allow the keyboard to communicate with this app using Full Access. The app records, not the keyboard.",
                         id: "onboarding.fullAccess"
                     ) {
-                        if !fullAccess {
+                        if hasConnected {
+                            Text("The keyboard has connected before. If voice stops working, check Full Access in Settings.")
+                                .font(.footnote)
+                        } else {
                             Text("Turn on Allow Full Access under Speech To Text Local in the same Keyboards screen, then show the keyboard once.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
@@ -39,7 +41,7 @@ struct OnboardingView: View {
 
                     stepCard(
                         number: 3, title: "Allow the microphone", done: micReady,
-                        text: "The app records only while a session runs and turns your words into text on this iPhone.",
+                        text: "The app uses the microphone for keyboard sessions and in-app dictation. It turns your words into text on this device.",
                         id: "onboarding.mic"
                     ) {
                         if flow.usesTestAudio {
@@ -94,11 +96,10 @@ struct OnboardingView: View {
 
     private var micReady: Bool { flow.micPermission == .granted || flow.usesTestAudio }
 
-    private var allDone: Bool { keyboardAdded && fullAccess && micReady }
+    private var allDone: Bool { hasConnected && micReady }
 
     private func refresh() {
-        keyboardAdded = KeyboardSetup.isAdded
-        fullAccess = KeyboardSetup.hasFullAccess
+        hasConnected = KeyboardSetup.hasConnected
     }
 
     private var header: some View {
@@ -108,7 +109,7 @@ struct OnboardingView: View {
                 .foregroundStyle(Color.accentColor)
             Text("Dictate in any app")
                 .font(.largeTitle.weight(.bold))
-            Text("Speak and the Speech To Text Local keyboard types it, in English or Hindi + English, with speech models that run on this iPhone.")
+            Text("Speak and the Speech To Text Local keyboard types it, in English or Hindi + English, with speech models that run on this device.")
                 .font(.body)
                 .foregroundStyle(.secondary)
         }

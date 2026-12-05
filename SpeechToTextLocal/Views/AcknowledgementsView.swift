@@ -7,7 +7,7 @@ struct AcknowledgementsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("These engines and models turn speech into text on this iPhone. Their credits and license terms are below.")
+            Text("These engines and models turn speech into text on this device. Their credits and license terms are below.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 

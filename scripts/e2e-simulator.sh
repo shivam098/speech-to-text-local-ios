@@ -1,7 +1,7 @@
 #!/bin/bash
 # The end-to-end check on a simulator: adds the keyboard in Settings (with Full Access), starts a flow session in the
 # app, dictates with the keyboard into Contacts (English, then Hindi + English), checks a dictation finished in another
-# app goes to History, that the keyboard starts a session when the app is gone, Dictate to clipboard, the keyboard's
+# app goes to History, local typing with/without Full Access and a manually started session, Dictate to clipboard, the keyboard's
 # ✕, undo, History and keys, the in-app dictation pad, the App Shortcuts and the Acknowledgements. Then each of the
 # five models (testModel1…5) in the pad and with the keyboard.
 #
@@ -70,8 +70,8 @@ xcrun simctl bootstatus "$UDID" -b >/dev/null
 xcodegen generate >/dev/null
 xcodebuild build-for-testing -scheme SpeechToTextLocalE2E -destination "id=$UDID" -derivedDataPath "$DERIVED" -quiet
 xcrun simctl install "$UDID" "$DERIVED/Build/Products/Debug-iphonesimulator/SpeechToTextLocal.app"
-xcrun simctl privacy "$UDID" grant microphone com.speechtotextlocal.app
 
+# The DEBUG WAV source doesn't require microphone permission. Keep the simulator's privacy decisions untouched.
 export TEST_RUNNER_E2E_AUDIO_EN="$AUDIO/english.wav"
 export TEST_RUNNER_E2E_AUDIO_HI="$AUDIO/hindi-english.wav"
 export TEST_RUNNER_E2E_EXPECT_EN="${E2E_EXPECT_EN:-testing|flow}"
@@ -81,7 +81,7 @@ export TEST_RUNNER_E2E_SCREENSHOTS="$SHOTS"
 LOG="$DERIVED/e2e.log"
 STATUS=0
 xcodebuild test-without-building -scheme SpeechToTextLocalE2E -destination "id=$UDID" -derivedDataPath "$DERIVED" \
-    ${ONLY[@]+"${ONLY[@]}"} >"$LOG" 2>&1 || STATUS=$?
+    -parallel-testing-enabled NO ${ONLY[@]+"${ONLY[@]}"} >"$LOG" 2>&1 || STATUS=$?
 grep -E "Test Case|error:|E2E |\*\* TEST" "$LOG" || true
 echo "Screenshots: $SHOTS (full log: $LOG)"
 exit $STATUS

@@ -1,19 +1,12 @@
+import DictationStatusKit
 import Foundation
 import ThumbFreeCore
 
 /// What a dictation is spoken in. The raw values are the offline engine's (`OfflineSpeech.DictationLanguage`), so the
 /// two map one to one; the names differ so the app's one file that imports the engine sees no clash.
-public enum SpeechLanguage: String, Codable, CaseIterable, Sendable {
-    case english
-    case hindiEnglish
+public typealias SpeechLanguage = DictationStatusKit.SpeechLanguage
 
-    public var title: String {
-        switch self {
-        case .english: return "English"
-        case .hindiEnglish: return "Hindi + English"
-        }
-    }
-
+extension SpeechLanguage {
     /// For the keyboard's language key.
     public var shortTitle: String {
         switch self {

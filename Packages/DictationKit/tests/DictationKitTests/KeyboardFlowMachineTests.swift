@@ -43,11 +43,12 @@ final class KeyboardFlowMachineTests: XCTestCase {
         return try XCTUnwrap(start.requestID)
     }
 
-    func testWithoutFullAccessItOnlyExplains() {
+    func testWithoutFullAccessVoiceIgnoresSessionAndSendsNothing() {
         var k = KeyboardFlowMachine(now: t0)
         XCTAssertEqual(k.handle(.appeared(hasFullAccess: false, hostID: "doc", snapshot: nil, now: t0)), [])
         XCTAssertEqual(k.state, .needsFullAccess)
         XCTAssertEqual(k.handle(.snapshot(snapshot(.ready), now: t0)), [])
+        XCTAssertNil(k.snapshot)
         XCTAssertEqual(k.handle(.micTapped(language: .english, now: t0)), [])
         XCTAssertEqual(k.state, .needsFullAccess)
 
@@ -58,12 +59,13 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(k.state, .ready)
     }
 
-    func testNoSessionOffersToStartOneInTheApp() {
+    func testNoSessionCannotStartVoiceUntilUserStartsAppSession() {
         var k = KeyboardFlowMachine(now: t0)
         _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", snapshot: snapshot(.off), now: t0))
         XCTAssertEqual(k.state, .noSession)
-        XCTAssertEqual(k.handle(.micTapped(language: .english, now: t0)), [.openApp(FlowURL.startSession)])
-        XCTAssertEqual(k.handle(.startSessionTapped), [.openApp(FlowURL.startSession)])
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: t0)), [])
+        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready), now: t0)), [])
+        XCTAssertEqual(sent(k.handle(.micTapped(language: .english, now: t0))).map(\.kind), [.start])
     }
 
     func testAKilledAppIsFoundByItsOldHeartbeat() {
@@ -78,7 +80,7 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(k.state, .checking(since: at(30)))
         XCTAssertEqual(k.handle(.tick(now: at(31.6))), [])
         XCTAssertEqual(k.state, .noSession)
-        XCTAssertEqual(k.handle(.micTapped(language: .english, now: at(32))), [.openApp(FlowURL.startSession)])
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: at(32))), [])
     }
 
     func testAQuietHeartbeatIsCheckedWithAPing() {

@@ -1,5 +1,5 @@
 import AppIntents
-import DictationKit
+import DictationStatusKit
 import SwiftUI
 import WidgetKit
 
@@ -28,7 +28,7 @@ struct DictationStatusValueProvider: ControlValueProvider {
 
     func currentValue() async throws -> DictationStatus {
         let now = Date()
-        guard let status = DictationStatus.load(from: .shared), !status.isStale(at: now) else {
+        guard let url = StatusLocation.shared, let status = DictationStatus.load(at: url), !status.isStale(at: now) else {
             return DictationStatus(updatedAt: now)
         }
 

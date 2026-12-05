@@ -8,9 +8,6 @@ protocol KeyboardHost: AnyObject {
     var hostID: String? { get }
     var textDocumentProxy: UITextDocumentProxy { get }
     var hasFullAccess: Bool { get }
-    var needsInputModeSwitchKey: Bool { get }
-    func advanceToNextInputMode()
-    @discardableResult func openApp(_ url: URL) -> Bool
 }
 
 /// The keyboard's side of the flow session. It never records (iOS keeps the microphone from keyboards): the app does,
@@ -38,12 +35,14 @@ final class KeyboardModel: ObservableObject {
     /// The clock key's list: recent dictations from History (the start of each), to type again.
     @Published private(set) var showingHistory = false
     @Published private(set) var recent: [HistoryExcerpt] = []
-    @Published private(set) var needsGlobeKey = false
     @Published private(set) var returnKeyTitle = "return"
 
     private var machine: KeyboardFlowMachine
-    private let mailbox: FlowMailbox
-    private let store: SettingsStore
+    // Resolve the group only after iOS grants this keyboard Full Access, not at extension launch.
+    private let makeMailbox: () -> FlowMailbox
+    private let makeStore: () -> SettingsStore
+    private lazy var mailbox = makeMailbox()
+    private lazy var store = makeStore()
     private var observation: DarwinNotifier.Observation?
     private var poll: Timer?
     private weak var controller: KeyboardHost?
@@ -72,14 +71,15 @@ final class KeyboardModel: ObservableObject {
     private var deleteTimer: Timer?
     private var deleteRepeats = 0
 
-    init(mailbox: FlowMailbox = FlowMailbox(paths: .shared), store: SettingsStore = .shared) {
-        self.mailbox = mailbox
-        self.store = store
+    init(mailbox: @escaping @autoclosure () -> FlowMailbox = FlowMailbox(paths: .shared),
+         store: @escaping @autoclosure () -> SettingsStore = .shared) {
+        makeMailbox = mailbox
+        makeStore = store
         let now = Date()
         machine = KeyboardFlowMachine(now: now)
         state = machine.state
-        language = store.load().language
-        settledResults = store.handledResults()
+        language = .english
+        settledResults = []
     }
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
@@ -113,6 +113,18 @@ final class KeyboardModel: ObservableObject {
             poll = Timer.scheduledTimer(withTimeInterval: FlowTiming.pollInterval, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.pollTick() }
             }
+        } else {
+            stopObserving()
+            showingHistory = false
+            recent = []
+            pendingInsert = nil
+            notice = nil
+            invalidateTyped()
+            typing?.insertion.cancelled = true
+            typing = nil
+            preview = ""
+            for insertion in confirming.values { insertion.cancelled = true }
+            settledResults = []
         }
 
         // The text box first, then the snapshot: a dictation that finished while the keyboard was away isn't typed
@@ -128,19 +140,28 @@ final class KeyboardModel: ObservableObject {
     func detach(_ controller: KeyboardHost) {
         guard self.controller === controller else { return }
         isAttached = false
-        poll?.invalidate()
-        poll = nil
-        observation?.cancel()
-        observation = nil
+        stopObserving()
         stopDeleteRepeat()
         // Put away, the keyboard doesn't see the cursor move: nothing typed so far is taken back.
         invalidateTyped()
     }
 
+    private func stopObserving() {
+        poll?.invalidate()
+        poll = nil
+        observation?.cancel()
+        observation = nil
+    }
+
     /// iOS says the text or the selection changed: another text box, or the cursor moved or the text changed in this
     /// one. Not for the keyboard's own typing, which iOS doesn't report (and `editing` covers).
     func textChanged(_ controller: KeyboardHost) {
-        guard self.controller === controller else { return }
+        guard isAttached, self.controller === controller else { return }
+        let voiceAccessExpected = state != .needsFullAccess
+        if controller.hasFullAccess != voiceAccessExpected {
+            attach(controller)
+            return
+        }
         refreshKeys()
         if !editing {
             invalidateTyped()
@@ -157,16 +178,21 @@ final class KeyboardModel: ObservableObject {
 
     private func refreshKeys() {
         guard let controller else { return }
-        needsGlobeKey = controller.needsInputModeSwitchKey
         returnKeyTitle = Self.title(for: controller.textDocumentProxy.returnKeyType ?? .default)
     }
 
     private func pollTick() {
+        guard isAttached, let controller else { return }
+        guard controller.hasFullAccess else {
+            attach(controller)
+            return
+        }
         readSnapshot()
         run(machine.handle(.tick(now: Date())))
     }
 
     private func readSnapshot() {
+        guard isAttached, controller?.hasFullAccess == true else { return }
         let snap = mailbox.readSnapshot()
         snapshot = snap
         run(machine.handle(.snapshot(snap, now: Date())))
@@ -177,21 +203,18 @@ final class KeyboardModel: ObservableObject {
     func micTapped() {
         notice = nil
         showingHistory = false
-        guard state == .ready || state == .noSession else { return }
-        if state == .ready {
-            guard let controller, let host = controller.hostID else {
-                notice = "Select a text field and try again."
-                return
-            }
-            if host != machine.hostID {
-                run(machine.handle(.appeared(
-                    hasFullAccess: controller.hasFullAccess, hostID: host, snapshot: mailbox.readSnapshot(), now: Date())))
-                guard state == .ready else { return }
-            }
+        guard state == .ready, let controller, controller.hasFullAccess else { return }
+        guard let host = controller.hostID else {
+            notice = "Select a text field and try again."
+            return
         }
-        let before = state
+        if host != machine.hostID {
+            run(machine.handle(.appeared(
+                hasFullAccess: true, hostID: host, snapshot: mailbox.readSnapshot(), now: Date())))
+            guard state == .ready else { return }
+        }
         run(machine.handle(.micTapped(language: language, now: Date())))
-        if before == .ready, let id = machine.ownRequestID, let host = machine.hostID, let proxy {
+        if let id = machine.ownRequestID, let proxy {
             typing = (id, DictationText.liveTyping(
                 textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load()),
                 Insertion(hostID: host))
@@ -219,15 +242,8 @@ final class KeyboardModel: ObservableObject {
         haptic(.light)
     }
 
-    func startSessionTapped() {
-        run(machine.handle(.startSessionTapped))
-    }
-
-    func openSetup() {
-        controller?.openApp(FlowURL.setup)
-    }
-
     func toggleLanguage() {
+        guard controller?.hasFullAccess == true else { return }
         notice = nil
         let choice = store.keyboardLanguage(with: snapshot, togglingFrom: language)
         language = choice.language
@@ -238,17 +254,15 @@ final class KeyboardModel: ObservableObject {
         haptic(.light)
     }
 
-    func space() {
+    func typeKey(_ text: String) {
+        guard isAttached, !state.isDictating else { return }
         notice = nil
         invalidateTyped()
-        proxy?.insertText(" ")
+        proxy?.insertText(text)
     }
 
-    func returnKey() {
-        notice = nil
-        invalidateTyped()
-        proxy?.insertText("\n")
-    }
+    func space() { typeKey(" ") }
+    func returnKey() { typeKey("\n") }
 
     func deleteDown() {
         notice = nil
@@ -278,10 +292,6 @@ final class KeyboardModel: ObservableObject {
     private func stopDeleteRepeat() {
         deleteTimer?.invalidate()
         deleteTimer = nil
-    }
-
-    func nextKeyboard() {
-        controller?.advanceToNextInputMode()
     }
 
     /// Takes back the last dictation typed, if it's still right before the cursor, where it was typed.
@@ -331,12 +341,14 @@ final class KeyboardModel: ObservableObject {
 
     /// A keyboard result was typed or thrown away: the app drops it from the snapshot, and no keyboard offers it again.
     private func settled(_ requestID: UUID, _ delivery: FlowCommand.Delivery) {
+        guard controller?.hasFullAccess == true else { return }
         settledResults.insert(requestID)
         store.noteHandled(requestID)
         send(.ack(requestID, delivery))
     }
 
     func toggleHistory() {
+        guard controller?.hasFullAccess == true else { return }
         notice = nil
         if showingHistory {
             showingHistory = false
@@ -380,10 +392,6 @@ final class KeyboardModel: ObservableObject {
             switch effect {
             case .send(let command):
                 send(command)
-            case .openApp(let url):
-                if controller?.openApp(url) != true {
-                    notice = "Open Speech To Text Local and tap Start session."
-                }
             case .progress(let progress, let own):
                 show(progress, own: own)
             case .deliver(let result, let insert):
@@ -414,6 +422,7 @@ final class KeyboardModel: ObservableObject {
         if message != machine.message {
             message = machine.message
         }
+        guard controller?.hasFullAccess == true else { return }
         let choice = store.keyboardLanguage(with: machine.snapshot)
         if let command = choice.command {
             send(command)
@@ -433,6 +442,7 @@ final class KeyboardModel: ObservableObject {
     }
 
     private func send(_ command: FlowCommand) {
+        guard controller?.hasFullAccess == true else { return }
         do {
             _ = try mailbox.send(command)
             DarwinNotifier.shared.post(FlowSignal(command.kind))
@@ -444,7 +454,7 @@ final class KeyboardModel: ObservableObject {
     /// Text may be typed for a dictation started in `hostID`: the keyboard is on screen, in that text box.
     private func canType(into hostID: String?) -> Bool {
         guard isAttached, let hostID, let controller else { return false }
-        return controller.hostID == hostID
+        return controller.hasFullAccess && controller.hostID == hostID
     }
 
     private func show(_ progress: DictationProgress, own: Bool) {

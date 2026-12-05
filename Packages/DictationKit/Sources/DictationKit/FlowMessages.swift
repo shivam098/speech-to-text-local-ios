@@ -1,8 +1,9 @@
+import DictationStatusKit
 import Foundation
 
 /// What the flow session is doing, as the keyboard sees it.
 public enum FlowPhase: String, Codable, Sendable {
-    /// No session: the microphone is off; the keyboard offers "Start session", which opens the app.
+    /// No session: the microphone is off; the keyboard types locally.
     case off
     /// The app is turning the microphone on and loading the model.
     case starting
@@ -331,7 +332,7 @@ public enum FlowTiming {
     public static let heartbeatStaleAfter: TimeInterval = 5
     /// The keyboard waits this long for the app to start recording.
     public static let startAckTimeout: TimeInterval = 3
-    /// The keyboard waits this long for an answer to a ping before it offers "Start session".
+    /// The keyboard waits this long for an answer to a ping before it shows the manual session instructions.
     public static let pingTimeout: TimeInterval = 1.5
     /// The longest the keyboard waits for a transcript (while the app's heartbeat stays fresh).
     public static let resultTimeout: TimeInterval = 120

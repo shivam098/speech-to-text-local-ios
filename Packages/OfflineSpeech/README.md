@@ -31,8 +31,9 @@ scripts/make-test-audio.sh           # only for the tests: speech clips made wit
 ```
 
 - `fetch-engines.sh` downloads whisper.cpp 1.9.5 (release b5454) and sherpa-onnx 2.0.1 with ONNX Runtime 1.28.2. Both
-  are upstream release xcframeworks, pinned by SHA-256 in the script and used unmodified. It keeps only their iOS
-  slices: `ios-arm64` and `ios-arm64_x86_64-simulator`. The pins are also in `Engines/PINS`.
+  are upstream releases pinned by SHA-256. It keeps their `ios-arm64` and `ios-arm64_x86_64-simulator` slices.
+  Packaging adds a required-reason manifest to the Sherpa framework (it checks model file metadata), resealing its
+  local ad-hoc signature without changing the recognition code. The pins are also in `Engines/PINS`.
 - `fetch-models.sh` clones a model from the Mac apps' model folders when a copy there has the right SHA-256. Otherwise
   it downloads the model. Either way it verifies every file.
 - Both scripts are safe to run while another run is going, as when two builds start at once. Runs take turns on a lock
@@ -71,7 +72,9 @@ targets:
 - Keyboard extensions get about 48–70 MB of memory, which is less than any model needs. The keyboard should hand
   dictation to the app (audio in the background) and not link this package itself.
 - Ship `OfflineSpeechNotices.text` on an acknowledgements screen. It holds the licences of the engines, ONNX Runtime's
-  third-party notices and the models' licences (CC BY 4.0, CC BY-SA 4.0, Apache 2.0, MIT).
+  third-party notices and model-specific terms. In particular, Banafo describes the bundled older Kroko ONNX
+  weights as non-commercial only; the newer CC BY-SA `.data` weights are not bundled. The separate punctuation
+  files remain Apache-2.0. No App Store redistribution clearance is established.
 
 ## API
 

@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 /// The whole loop on a simulator, as a person would do it: set up the keyboard in Settings, start a flow session in
@@ -25,19 +26,28 @@ final class FlowE2ETests: XCTestCase {
     /// Onboarding, then the keyboard added in Settings with Full Access, as the onboarding says.
     func test1SetUpTheKeyboard() throws {
         launchApp(reset: true)
-        XCTAssertTrue(app.otherElements["onboarding.keyboard"].waitForExistence(timeout: 10) ||
-                      app.staticTexts["Add the keyboard"].waitForExistence(timeout: 5))
+        openSetupGuideIfNeeded()
+        XCTAssertTrue(app.staticTexts["Add the keyboard"].waitForExistence(timeout: 5))
         screenshot("01-onboarding")
 
-        addKeyboardInSettings()
+        addKeyboardInSettings(fullAccess: false)
+        let field = newContactField()
+        switchToOurKeyboard(in: contacts)
+        XCTAssertFalse(contacts.buttons["kb.mic"].exists)
+        XCTAssertFalse(contacts.buttons["kb.history"].exists)
+        for id in ["kb.shift", "kb.key.h", "kb.key.i", "kb.space", "kb.symbols", "kb.key.2", "kb.key.!", "kb.delete"] {
+            contacts.buttons[id].tap()
+        }
+        XCTAssertTrue(waitUntil { self.typed(field) == "Hi 2" })
+        contacts.buttons["kb.globe"].tap()
+        XCTAssertTrue(contacts.buttons["kb.symbols"].waitForNonExistence(timeout: 10), "the globe didn't switch keyboards")
+        addKeyboardInSettings(fullAccess: true)
 
         // Settings can terminate the host when it grants the extension Full Access. Start a fresh process without
         // repeating the initial state reset instead of trying to activate a process that may already be gone.
         app.launchArguments = []
         app.launch()
-        // The app notices Full Access once the keyboard has been shown with it; the step list updates when the app
-        // comes back.
-        XCTAssertTrue(app.buttons["onboarding.done"].waitForExistence(timeout: 10))
+        openSetupGuideIfNeeded()
         screenshot("02-onboarding-keyboard-added")
         app.buttons["onboarding.done"].tap()
         XCTAssertTrue(app.buttons["session.start"].waitForExistence(timeout: 10))
@@ -139,23 +149,24 @@ final class FlowE2ETests: XCTestCase {
         screenshot("11-history")
     }
 
-    /// With the app gone, the keyboard's "Start session" opens it and starts one.
-    func test5TheKeyboardStartsASessionWhenTheAppIsGone() throws {
+    /// With the app gone, the keyboard types; only the user starting a session restores the mic.
+    func test5TypingUntilUserStartsSessionInApp() throws {
         launchApp(audio: env["E2E_AUDIO_EN"])
         app.terminate()
 
-        _ = newContactField()
+        let field = newContactField()
         switchToOurKeyboard(in: contacts)
-        let start = contacts.buttons["kb.startSession"]
-        XCTAssertTrue(start.waitForExistence(timeout: 15), "the keyboard didn't notice the app is gone")
+        let key = contacts.buttons["kb.key.a"]
+        XCTAssertTrue(key.waitForExistence(timeout: 15), "the keyboard didn't return to typing")
+        XCTAssertTrue(contacts.staticTexts["kb.status"].label.contains("start a session in the app"))
+        key.tap()
+        XCTAssertTrue(waitUntil { self.typed(field) == "a" })
+        XCTAssertEqual(app.state, .notRunning)
         screenshot("12-keyboard-no-session")
-        start.tap()
 
-        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15), "the keyboard didn't open the app")
-        XCTAssertTrue(app.descendants(matching: .any)["session.goBack"].waitForExistence(timeout: 10))
-        XCTAssertTrue(waitForStatus("Session on"))
-        screenshot("13-session-started-from-keyboard")
-
+        launchApp(audio: env["E2E_AUDIO_EN"])
+        startSession()
+        screenshot("13-session-started-in-app")
         contacts.activate()
         XCTAssertTrue(contacts.buttons["kb.mic"].waitForExistence(timeout: 15))
     }
@@ -634,7 +645,8 @@ final class FlowE2ETests: XCTestCase {
 
     /// Taps a tab, again if the tap landed while the app was still coming to the front.
     private func openTab(_ name: String) {
-        let tab = app.tabBars.buttons[name]
+        // The regular-width floating tab strip exposes ordinary buttons, not a tab bar.
+        let tab = UIDevice.current.userInterfaceIdiom == .pad ? app.buttons[name].firstMatch : app.tabBars.buttons[name]
         XCTAssertTrue(tab.waitForExistence(timeout: 10), "no \(name) tab")
         for _ in 0..<3 where !tab.isSelected {
             tab.tap()
@@ -684,7 +696,18 @@ final class FlowE2ETests: XCTestCase {
 
     // MARK: Settings
 
-    private func addKeyboardInSettings() {
+    private func openSetupGuideIfNeeded() {
+        let done = app.buttons["onboarding.done"]
+        if !done.waitForExistence(timeout: 3) {
+            openTab("Settings")
+            let guide = app.buttons["settings.setup"]
+            for _ in 0..<4 where !guide.isHittable { app.swipeUp() }
+            guide.tap()
+        }
+        XCTAssertTrue(done.waitForExistence(timeout: 10))
+    }
+
+    private func addKeyboardInSettings(fullAccess enabled: Bool) {
         settings.terminate()
         settings.launch()
         settings.buttons["com.apple.settings.general"].tap()
@@ -693,24 +716,32 @@ final class FlowE2ETests: XCTestCase {
         let ours = settings.staticTexts["com.speechtotextlocal.app.keyboard"]
         if !ours.waitForExistence(timeout: 3) {
             settings.buttons["AddNewKeyboard"].tap()
-            settings.staticTexts["com.speechtotextlocal.app"].tap()
-            XCTAssertTrue(ours.waitForExistence(timeout: 5), "the keyboard wasn't added")
+            let choice = settings.cells["com.speechtotextlocal.app"]
+            XCTAssertTrue(choice.waitForExistence(timeout: 5))
+            choice.tap()
+            // On a fresh simulator the first tap can land during the Add New Keyboard sheet's entrance.
+            if !ours.waitForExistence(timeout: 3), choice.isHittable {
+                choice.tap()
+            }
+            XCTAssertTrue(ours.waitForExistence(timeout: 10), "the keyboard wasn't added")
         }
 
         screenshot("01b-settings-keyboards")
         ours.tap()
         let fullAccess = settings.switches["Allow Full Access"]
         XCTAssertTrue(fullAccess.waitForExistence(timeout: 5))
-        if (fullAccess.value as? String) != "1" {
+        if (fullAccess.value as? String) != (enabled ? "1" : "0") {
             // The switch is at the right end of its row.
             fullAccess.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
-            let allow = settings.alerts.buttons["Allow"]
-            XCTAssertTrue(allow.waitForExistence(timeout: 5))
-            screenshot("01c-settings-full-access")
-            allow.tap()
+            if enabled {
+                let allow = settings.alerts.buttons["Allow"]
+                XCTAssertTrue(allow.waitForExistence(timeout: 5))
+                screenshot("01c-settings-full-access")
+                allow.tap()
+            }
         }
 
-        XCTAssertEqual(fullAccess.value as? String, "1")
+        XCTAssertEqual(fullAccess.value as? String, enabled ? "1" : "0")
     }
 
     // MARK: Contacts and Safari

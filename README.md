@@ -10,7 +10,7 @@ type as I speak, smart formatting, your words and History. Nothing you say leave
 iOS doesn't let keyboards use the microphone (not even with Full Access) and gives them very little memory, so, like
 every voice keyboard, the work is split:
 
-- **The app records and transcribes.** A *flow session* (started in the app, from the keyboard, the Control Center
+- **The app records and transcribes.** A *flow session* (started by the user in the app, from the Control Center
   control, the Action button or Shortcuts) turns the microphone on and keeps the app running in the background with an active audio session
   (`UIBackgroundModes: audio`). Audio is kept only between the keyboard's mic and ✓ / ✕; everything else is dropped.
   The session ends after 5, 15 (default) or 60 minutes without a dictation, or when you end it. While it's on, iOS
@@ -22,17 +22,19 @@ every voice keyboard, the work is split:
   ends. A retry after a lost route belongs to that loss: a newer interruption (a call) cancels it, and the microphone
   is tried again only once that interruption has ended. A microphone that won't start again never costs a dictation
   already recorded: it's written and delivered first, and the failure is reported on its own.
-- **The keyboard is a button and a text inserter.** Mic → listening (level, timer, the words so far) → ✓ types the
+- **The keyboard types without Full Access:** QWERTY letters, shift, numbers and punctuation go directly into the
+  current field; the keyboard does not open shared settings, History or the voice mailbox. For voice, grant Full
+  Access and start a session. Mic → listening (level, timer, the words so far) → ✓ types the
   text through `textDocumentProxy`, ✕ throws it away. Also: space, delete (hold to repeat), return, the globe key
-  (when iOS doesn't show its own), EN / HI+EN, undo the last dictation, and History (the newest 20; tap one to type
+  (tap to advance, hold for the system picker, including during dictation), EN / HI+EN, undo the last dictation, and History (the newest 20; tap one to type
   it). Text is typed only into the text box the dictation was started in. Undo and ✕ delete typed words only where
   they were typed: in that text box, with the text around the cursor exactly as the keyboard's last insert left it.
   If a full field refuses an insert, or its context doesn't show that it accepted all the words, nothing is undone.
   Anything else that moves the cursor or changes the text (a tap in the text, a key, iOS reporting a change, putting
   the keyboard away) ends undo for good, and ✕ then leaves the words already typed ("The cursor moved or the text
   changed…").
-- **No session?** The keyboard shows "Start session": it opens the app (`speechtotextlocal://session/start`), which
-  starts one; go back (◀ in the status bar) and dictate.
+- **No session?** Keep typing, or open the app yourself and tap **Start session** (or use the **Dictation session**
+  control). Return to your field and tap the mic. The keyboard never opens another app.
 - **Different text box?** If the keyboard is back in another app or text box when the text is ready, it isn't typed
   there: it's kept in History, and for 2 minutes the keyboard offers "Insert: …" (even with History off). Each
   dictation's result is kept separately, by request ID: the newest one not yet typed or dismissed is offered, and
@@ -71,7 +73,7 @@ Everything goes through the App Group `group.com.speechtotextlocal.app`:
   phrases, preview, the keyboard's results by request ID, heartbeat), and Darwin notifications (state, level, partial,
   result, heartbeat). The keyboard also rereads it every 0.5 s while it's shown.
 - Clocks (`FlowTiming`): the app renews its heartbeat every 2 s, and one older than 5 s means the app is gone (killed
-  or suspended), so the keyboard offers "Start session". During a dictation it waits 10 s longer ("Waiting for the
+  or suspended), so the keyboard returns to typing. During a dictation it waits 10 s longer ("Waiting for the
   app…", pinging and keeping ✓ / ✕) before it says the app stopped. The app has 3 s to start recording; a transcript
   is awaited for up to 120 s while the heartbeat stays fresh (then the keyboard sends ✓ once more if the app still
   says it's listening), or up to 30 minutes while the app says it's still transcribing (Hindi + English accurate
@@ -101,8 +103,8 @@ language. The picker warns when an accurate model wants more memory than the iPh
   stream submits no GPU work; one opened on the GPU is registered as it's returned and, if the app resigned active
   meanwhile, stopped then and opened again on the CPU. A dictation in the app stops when you leave the app. The
   English models always run on the CPU, and in the Simulator Whisper does too.
-- **The engine's first start decides.** The app starts the engine with the GPU allowed when it comes on screen (at
-  launch, and when the keyboard opens it to start a session). If the first start happens in the background instead
+- **The engine's first start decides.** The app starts the engine with the GPU allowed when it comes on screen.
+  If the first start happens in the background instead
   (the keyboard dictating after iOS relaunched the app), it's CPU-only, which is safe there, and stays CPU-only
   until the app restarts. A failed engine call shows its reason ("The speech engine failed: …").
 - **Hindi + English, accurate** reads the whole dictation once, when you stop; while you speak you see the fast
@@ -118,7 +120,7 @@ stand-in (`Tests/StubSpeechEngine.swift`).
 
 ## The app
 
-- **Onboarding**: add the keyboard, allow Full Access, allow the microphone.
+- **Onboarding**: add the keyboard. For voice, allow Full Access and the app's microphone.
 - **Flow**: session on / off and what it's doing, the model, the last dictation.
 - **Dictate**: a dictation pad in the app (copy, share, clear).
 - **History**: copy, delete; the keyboard can type any entry again.
@@ -163,8 +165,8 @@ stand-in (`Tests/StubSpeechEngine.swift`).
 ## Set up on the iPhone
 
 1. Build and install (below), open the app and follow the onboarding.
-2. Settings › General › Keyboard › Keyboards › Add New Keyboard… › Speech To Text Local. Tap it and turn on
-   **Allow Full Access**: the keyboard needs it to reach the app through the App Group.
+2. Settings › General › Keyboard › Keyboards › Add New Keyboard… › Speech To Text Local. Typing works immediately.
+   For voice and History, turn on **Allow Full Access**: these features reach the app through the App Group.
 3. Allow the microphone when the app asks.
 4. Start a session, open any app, hold the globe key, pick Speech To Text Local and tap the mic.
 5. Optional, iOS 18+: open Control Center, tap +, Add a Control, search "Speech To Text Local" and add **Dictation
@@ -209,11 +211,10 @@ from `project.yml` (and run `xcodegen generate`) to sign the rest.
 # The app's unit tests (recorder, session controller, audio, results).
 xcodebuild test -scheme SpeechToTextLocal -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 
-# End to end on a simulator (about 20 minutes): adds the keyboard with Full Access in Settings, starts a session,
-# dictates with the keyboard into Contacts (English, then Hindi + English), and checks History, the keyboard's
-# "Start session", Dictate to clipboard, ✕ / undo / keys, the dictation pad, the App Shortcuts, the Control Center
-# control and the Live Activity on the Lock Screen, and the Acknowledgements. Then each of the five models, in the
-# dictation pad and with the keyboard.
+# End to end on a simulator: type in Contacts with Full Access off and switch keyboards using the globe.
+# Then grant Full Access in Settings, start a session, and dictate English and Hindi + English. Covers History,
+# clipboard, undo, the pad, App Shortcuts, the Lock Screen control/Live Activity and Acknowledgements.
+# Each of the five models also runs in both the pad and keyboard.
 E2E_EXPECT_EN="testing&pull request" scripts/e2e-simulator.sh
 scripts/e2e-simulator.sh FlowE2ETests/testModel4HindiEnglishFast   # or only some tests
 ```
@@ -222,7 +223,8 @@ A run of only some tests starts with `FlowE2ETests/test1SetUpTheKeyboard` (the s
 fresh simulator: the others need the keyboard added with Full Access and onboarding done.
 
 The end-to-end test needs no microphone: the DEBUG app plays sound files made with `say` instead
-(`-DebugAudioFile <path>`), so every run hears the same speech. `E2E_EXPECT_EN` and `E2E_EXPECT_HI` are the words the
+(`-DebugAudioFile <path>`), so every run hears the same speech without changing the simulator's microphone
+permission. `E2E_EXPECT_EN` and `E2E_EXPECT_HI` are the words the
 typed text must contain ("|" between alternatives, "&" between words that must all be there). Screenshots go to
 `.build/e2e-screenshots`.
 
@@ -231,7 +233,7 @@ typed text must contain ("|" between alternatives, "&" between words that must a
 ```
 Packages/DictationKit/      ThumbFreeCore (the Mac's ThumbFree code: formatter, live typing, vocabulary, preview,
                             History rules) and DictationKit (App Group, settings, IPC, session and keyboard state
-                            machines, History store)
+                            machines, History store); the widget links only DictationStatusKit (status.json)
 Packages/OfflineSpeech/     the speech engines and the model catalog (the app only)
 SpeechToTextLocal/          the app: Flow (the session), Audio, Speech (engines, recorder), Intents, Views
 SpeechToTextLocalKeyboard/  the keyboard extension
@@ -248,7 +250,7 @@ project.yml                 XcodeGen spec (the source of truth)
 
 - Dictation needs a session in the app, because iOS keyboards can't record (Wispr Flow works the same way). A call
   pauses the session; while it's paused the app has no active audio session, so iOS may suspend it, and the keyboard
-  then says the app stopped and offers "Start session".
+  then returns to typing and explains how to start a session manually.
 - Once the microphone is off (End session, or a GPU decode moved to the CPU as the app leaves the screen), iOS gives
   the app in the background about 30 s to finish. A longer decode (Hindi + English accurate on the CPU) carries on
   the next time the app runs.

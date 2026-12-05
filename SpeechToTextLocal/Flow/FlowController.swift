@@ -213,7 +213,7 @@ final class FlowController: ObservableObject {
         let attempts = machine.attempts
         openSession()
         if machine.attempts != attempts {
-            // The app (on screen), the keyboard's link or the Action button opens the microphone, not the control.
+            // The app (on screen), a user-invoked link or the Action button opens the microphone, not the control.
             controlSession = nil
         }
     }
@@ -229,7 +229,7 @@ final class FlowController: ObservableObject {
         stopAudioIfUnneeded()
     }
 
-    /// "Start dictation session" (the intent): opens the session as the keyboard's link does, and waits until the
+    /// "Start dictation session" (the intent): opens the session and waits until the
     /// microphone is on, or its start attempt (or a newer one) failed (no microphone permission, say), even while the
     /// session stays to finish a dictation.
     func startSessionAndWait(timeout: TimeInterval = 30) async -> SessionStartOutcome {
@@ -406,7 +406,7 @@ final class FlowController: ObservableObject {
         Log.flow.info("opened with \(url.absoluteString, privacy: .public)")
         switch route {
         case .startSession:
-            // From the keyboard's "Start session" or the Action button: the session screen says to go back.
+            // From a user-invoked link or the Action button: the session screen says to go back.
             pendingRoute = .startSession
             startSession()
         case .endSession:
