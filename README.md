@@ -175,6 +175,9 @@ stand-in (`Tests/StubSpeechEngine.swift`).
 
 Needs Xcode 26 and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`); runs on iOS 17+.
 
+For public distribution, see the [App Store packaging audit](docs/app-store-packaging.md). An unsigned build is
+not clearance to distribute the models or submit the keyboard.
+
 ```bash
 scripts/fetch-engines.sh       # whisper.cpp and sherpa-onnx for iOS, into Packages/OfflineSpeech/Engines (gitignored)
 scripts/fetch-models.sh all    # the models, into ModelCache/ (gitignored): 1.8 GB

@@ -2,16 +2,20 @@ Speech models used by OfflineSpeech. They are not part of the package: scripts/f
 (pinned by SHA-256, see scripts/models.tsv) and scripts/bundle-models.sh copies them into the app, unmodified.
 
 - Kroko ASR English streaming Zipformer, by Banafo (https://huggingface.co/Banafo/Kroko-ASR), community model:
-  "English, live". Creative Commons Attribution-ShareAlike 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
-  Used unmodified, from the models-kroko-en-live-1 release of https://github.com/shivam098/thumbfree-mac, which has
-  a NOTICE.txt.
+  "English, live". The source release identifies these four unmodified files as the 2025-08-06 community model
+  under Creative Commons Attribution-ShareAlike 4.0 (https://creativecommons.org/licenses/by-sa/4.0/):
+  https://github.com/shivam098/thumbfree-mac/releases/download/models-kroko-en-live-1/NOTICE.txt
+  Model files: https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06
 - Edge-Punct-Casing (https://huggingface.co/frankyoujian/Edge-Punct-Casing): punctuation and casing for
-  "English, live". Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Used unmodified.
+  "English, live". Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). From frankyoujian,
+  via sherpa-onnx; model.int8.onnx and bpe.vocab are renamed punct.int8.onnx and punct-bpe.vocab, with no change
+  to their contents.
 - NVIDIA Parakeet TDT CTC 110M (https://huggingface.co/nvidia/parakeet-tdt_ctc-110m), TDT head, int8 ONNX export made
-  for sherpa-onnx: "English". Mirrored in the models-parakeet-110m-1 release of
-  https://github.com/shivam098/thumbfree-mac.
+  by k2-fsa/sherpa-onnx: "English". Copyright NVIDIA Corporation. Source notice:
+  https://github.com/shivam098/thumbfree-mac/releases/download/models-parakeet-110m-1/NOTICE.txt
 - NVIDIA Parakeet TDT 0.6B v2 (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), int8 ONNX export made for
-  sherpa-onnx (https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8): "English, accurate".
+  sherpa-onnx by the sherpa-onnx project: "English, accurate". Export and attribution:
+  https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/blob/84b478d541cdbf0c296a7ab5f1e20a6f8f998114/README.md
   Both Parakeet models are by NVIDIA, licensed under Creative Commons Attribution 4.0
   (https://creativecommons.org/licenses/by/4.0/).
 - Oriserve/Whisper-Hindi2Hinglish-Swift (https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Swift), fine-tuned
@@ -29,6 +33,9 @@ Speech models used by OfflineSpeech. They are not part of the package: scripts/f
   conditions of any kind.
 - Silero VAD v6.2.0 (https://github.com/snakers4/silero-vad), in the ggml format from
   https://huggingface.co/ggml-org/whisper-vad: finding pauses in speech. MIT License below.
+
+The full Apache License, Version 2.0, applicable to Edge-Punct-Casing and the two Oriserve models is included in
+the accompanying SherpaOnnxC-NOTICE.txt (first license text).
 
 ================================================================================
 OpenAI Whisper (mel filter bank and tokenizer vocabulary in the Hindi + English models)
