@@ -47,6 +47,7 @@ make_audio() { # voice, text, output
 }
 
 make_audio Samantha "Testing the flow keyboard on the iPhone simulator. Send the pull request and commit." english.wav
+make_audio Samantha "The meeting starts at nine. [[slnc 2500]] Please send the notes today." english-live-pause.wav
 make_audio Lekha "नमस्ते, आज की meeting बहुत अच्छी थी। कल हम pull request भेजेंगे।" hindi-english.wav
 
 UDID=$(xcrun simctl list devices available -j | python3 -c "
@@ -73,6 +74,7 @@ xcrun simctl install "$UDID" "$DERIVED/Build/Products/Debug-iphonesimulator/Spee
 
 # The DEBUG WAV source doesn't require microphone permission. Keep the simulator's privacy decisions untouched.
 export TEST_RUNNER_E2E_AUDIO_EN="$AUDIO/english.wav"
+export TEST_RUNNER_E2E_AUDIO_EN_PAUSE="$AUDIO/english-live-pause.wav"
 export TEST_RUNNER_E2E_AUDIO_HI="$AUDIO/hindi-english.wav"
 export TEST_RUNNER_E2E_EXPECT_EN="${E2E_EXPECT_EN:-testing|flow}"
 export TEST_RUNNER_E2E_EXPECT_HI="${E2E_EXPECT_HI:-meeting|request|namaste|नमस्ते}"

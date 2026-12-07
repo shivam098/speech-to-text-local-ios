@@ -63,6 +63,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.speechtotextlocal.app
         PRODUCT_NAME: SpeechToTextLocal
+        STT_PRIVACY_POLICY_URL: "https://shivam098.github.io/speech-to-text-local-ios/privacy/"
         GENERATE_INFOPLIST_FILE: "YES"
         INFOPLIST_KEY_CFBundleDisplayName: Speech To Text Local
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Speech To Text Local listens while a dictation session is on and turns your voice into text on this iPhone.

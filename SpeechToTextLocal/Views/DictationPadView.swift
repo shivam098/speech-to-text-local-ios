@@ -3,11 +3,19 @@ import SwiftUI
 import ThumbFreeCore
 import UIKit
 
+/// Live updates, the suspended completion handler, and History must edit the same current text.
+@MainActor
+final class DictationPadDocument: ObservableObject {
+    @Published var text = UserDefaults.standard.string(forKey: "padText") ?? "" {
+        didSet { UserDefaults.standard.set(text, forKey: "padText") }
+    }
+}
+
 /// A notepad to dictate into without the keyboard: the app records itself (no session needed). With "Type as I
 /// speak", finished phrases are typed while you go on talking, as the keyboard does.
 struct DictationPadView: View {
     @EnvironmentObject private var flow: FlowController
-    @AppStorage("padText") private var text = ""
+    @EnvironmentObject private var pad: DictationPadDocument
     @State private var typing: LiveTyping?
     @State private var pending = ""
     @State private var running = false
@@ -18,12 +26,12 @@ struct DictationPadView: View {
         NavigationStack {
             VStack(spacing: 12) {
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: $text)
+                    TextEditor(text: $pad.text)
                         .focused($editing)
                         .scrollContentBackground(.hidden)
                         .padding(8)
                         .accessibilityIdentifier("pad.text")
-                    if text.isEmpty && !running {
+                    if pad.text.isEmpty && !running {
                         Text("Tap the mic and speak. Your words appear here.")
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 13)
@@ -100,24 +108,24 @@ struct DictationPadView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        UIPasteboard.general.string = text
+                        UIPasteboard.general.string = pad.text
                         notice = "Copied."
                     } label: {
                         Image(systemName: "doc.on.doc")
                     }
-                    .disabled(text.isEmpty)
+                    .disabled(pad.text.isEmpty)
                     .accessibilityLabel("Copy")
 
-                    ShareLink(item: text)
-                        .disabled(text.isEmpty)
+                    ShareLink(item: pad.text)
+                        .disabled(pad.text.isEmpty)
 
                     Button(role: .destructive) {
-                        text = ""
+                        pad.text = ""
                         notice = nil
                     } label: {
                         Image(systemName: "trash")
                     }
-                    .disabled(text.isEmpty || running)
+                    .disabled(pad.text.isEmpty || running)
                     .accessibilityLabel("Clear")
                 }
 
@@ -150,17 +158,17 @@ struct DictationPadView: View {
         notice = nil
         pending = ""
         let live = DictationText.liveTyping(
-            textBefore: text, field: FieldInfo(password: false, search: false, multiLine: true), settings: flow.settings)
+            textBefore: pad.text, field: FieldInfo(password: false, search: false, multiLine: true), settings: flow.settings)
         typing = live
         running = true
         Task {
             let result = await flow.dictateInApp(source: HistoryStore.sourcePad, autoStop: false)
             switch result.outcome {
             case .text:
-                text += live.finish(result.phrases)
+                pad.text += live.finish(result.phrases)
             case .cancelled:
-                if !live.typed.isEmpty, text.hasSuffix(live.typed) {
-                    text.removeLast(live.typed.count)
+                if !live.typed.isEmpty, pad.text.hasSuffix(live.typed) {
+                    pad.text.removeLast(live.typed.count)
                 }
             case .empty:
                 notice = "Didn't hear anything."
@@ -180,7 +188,7 @@ struct DictationPadView: View {
         else { return }
         let step = typing.update(progress.phrases, progress.partial)
         if !step.type.isEmpty {
-            text += step.type
+            pad.text += step.type
         }
 
         pending = step.pending

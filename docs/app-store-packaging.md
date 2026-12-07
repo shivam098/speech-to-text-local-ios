@@ -72,12 +72,11 @@ It also says keyboards must not “Launch other apps besides Settings.”
 
 Settings → Privacy & data use explains on-device recognition, keyboard Full
 Access, and what deleting History does and does not erase. The help works
-offline. The publisher's policy link appears only when the app is built with
-`STT_PRIVACY_POLICY_URL` set to an HTTPS URL with a host. No default policy URL
-is supplied. For submission, set the **owner-approved, publicly reachable**
-URL on the archive build and in App Store Connect. Check the archived app's
-`STTPrivacyPolicyURL` value and open the link on the signed candidate. Local
-help without a published policy does not clear this gate.
+offline. The app target's `STT_PRIVACY_POLICY_URL` defaults to the
+[publisher's privacy policy](https://shivam098.github.io/speech-to-text-local-ios/privacy/).
+An empty or non-HTTPS override hides the link without hiding local help. For
+submission, use the same approved URL in App Store Connect, check the archived
+app's `STTPrivacyPolicyURL`, and open the link on the signed candidate.
 
 ## Required-reason APIs in the shipped bundles
 
@@ -86,7 +85,7 @@ apply per executable/dynamic library. These manifests describe API reasons, **no
 
 | Bundle | Declared category / reason | Source and purpose |
 |---|---|---|
-| App | UserDefaults `CA92.1`, `1C8F.1` | `DictationPadView`/`HistoryView` use app-only `@AppStorage("padText")`; `SettingsStore.shared` uses the team's App Group suite, falling back only to its own defaults. |
+| App | UserDefaults `CA92.1`, `1C8F.1` | The pad and History share `DictationPadDocument`, which persists edits in the existing app-only `padText` default. `SettingsStore.shared` uses the team's App Group suite, falling back only to its own defaults. |
 | App | FileTimestamp `C617.1`; SystemBootTime `35F9.1` | `SpeechModel.hasFile` → `Files.regularFileSize` checks regular-file type/size of bundled models via `stat`, not modification dates. `AudioPipeline` uses system uptime for the 100 ms meter interval, and `WhisperRecognizer` measures decode duration. Neither leaves the device. |
 | Keyboard | UserDefaults `1C8F.1`, `CA92.1` | `KeyboardModel` lazily opens `SettingsStore.shared` only for Full Access voice/settings/history coordination; its group suite and private fallback are the only defaults domains. |
 | Widget | Empty required-reason list | `DictationStatusKit` reads only the team's `Flow/status.json`, not defaults. The widget no longer links the rest of `DictationKit`; the archived executable has no `NSUserDefaults`/`CFPreferences` import. |
@@ -119,6 +118,11 @@ No disk-space, active-keyboard, tracking, global-defaults or vendor-purpose reas
 
 ### Simulator evidence and limitations
 
+- On a fresh iPhone 17 Pro simulator (iOS 26.5), keyboard setup and all five model cases passed with the real
+  offline decoders in the pad and the keyboard inside Contacts. The tests read the fields **after** dictation
+  finished. English Live retained both pause-separated sentences exactly on both surfaces:
+  “The meeting starts at nine. Please send the notes today.” Previously the settled pad lost the first sentence.
+  This is a synthetic-audio regression check, not a model license or a physical microphone test.
 - Dedicated iOS 26.5 iPhone 17 Pro: `FinalHost` 5/5, full `FinalApp` 51/51; `FinalAppUI` 3/3 for the real
   app's dictation pad, clipboard and acknowledgements with synthetic speech; full `FinalEngines` 47/47 with
   `OFFLINE_SPEECH_REQUIRE_MODELS=1` (real-model recognition, all five profiles). Dedicated iPad Air 11″ (M4):

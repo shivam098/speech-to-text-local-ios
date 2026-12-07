@@ -10,7 +10,7 @@ struct HistoryView: View {
     @State private var items: [HistoryItem] = []
     @State private var copiedID: String?
     @State private var confirmClear = false
-    @AppStorage("padText") private var padText = ""
+    @EnvironmentObject private var pad: DictationPadDocument
 
     var body: some View {
         NavigationStack {
@@ -48,7 +48,7 @@ struct HistoryView: View {
                             }
 
                             Button {
-                                padText += (padText.isEmpty || padText.hasSuffix("\n") ? "" : "\n") + item.text
+                                pad.text += (pad.text.isEmpty || pad.text.hasSuffix("\n") ? "" : "\n") + item.text
                             } label: {
                                 Label("Add to the dictation pad", systemImage: "square.and.pencil")
                             }

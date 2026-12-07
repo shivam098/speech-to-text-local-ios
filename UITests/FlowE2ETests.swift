@@ -491,10 +491,19 @@ final class FlowE2ETests: XCTestCase {
         privacy.tap()
         XCTAssertTrue(app.navigationBars["Privacy & data use"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["privacy.history"].exists)
-        if let expected = env["E2E_EXPECT_POLICY_LINK"] {
-            let link = app.descendants(matching: .any)["privacy.policy"].firstMatch
-            XCTAssertEqual(link.exists, expected == "1", "configured publisher policy link")
-            print("Checked publisher policy link: expected \(expected), present \(link.exists)")
+        let expected = env["E2E_EXPECT_POLICY_LINK"] ?? "1"
+        let link = app.descendants(matching: .any)["privacy.policy"].firstMatch
+        XCTAssertEqual(link.exists, expected == "1", "configured publisher policy link")
+        if expected == "1" {
+            XCTAssertEqual(link.label, "Publisher's privacy policy")
+        }
+        print("Checked publisher policy link: expected \(expected), present \(link.exists)")
+        // Only a publication smoke opens the browser; the normal Settings test stays offline.
+        if env["E2E_OPEN_PUBLISHED_POLICY"] == "1" {
+            link.tap()
+            XCTAssertTrue(safari.wait(for: .runningForeground, timeout: 15))
+            let heading = safari.webViews.descendants(matching: .any)["Privacy policy"].firstMatch
+            XCTAssertTrue(heading.waitForExistence(timeout: 30), "the published policy did not open")
         }
     }
 
@@ -576,7 +585,9 @@ final class FlowE2ETests: XCTestCase {
             ? expectation("E2E_EXPECT_EN", default: "testing|flow")
             : expectation("E2E_EXPECT_HI", default: "meeting|request|namaste")
         let name = model.id.replacingOccurrences(of: ".", with: "-")
-        launchApp(audio: env[model.english ? "E2E_AUDIO_EN" : "E2E_AUDIO_HI"])
+        let pauseFixture = model.id == "english.live" ? env["E2E_AUDIO_EN_PAUSE"] : nil
+        let exact = "The meeting starts at nine. Please send the notes today."
+        launchApp(audio: pauseFixture ?? env[model.english ? "E2E_AUDIO_EN" : "E2E_AUDIO_HI"])
         addTeardownBlock { [self] in
             // Back to the fast models and English, as a new install has them.
             launchApp()
@@ -596,7 +607,13 @@ final class FlowE2ETests: XCTestCase {
         waitForSpeechToEnd(seconds: 7)
         app.buttons["pad.mic"].tap()
         var stopped = Date()
-        let inApp = try waitForText(in: pad, matching: expected, timeout: model.timeout)
+        XCTAssertTrue(app.descendants(matching: .any)["pad.preview"].waitForNonExistence(timeout: model.timeout))
+        let inApp = self.typed(pad)
+        if pauseFixture != nil {
+            XCTAssertEqual(inApp, exact)
+        } else {
+            XCTAssertTrue(matches(inApp, expected), inApp)
+        }
         print("E2E \(model.id) in the app (\(Int(Date().timeIntervalSince(stopped))) s after stopping): \(inApp)")
         screenshot("model-\(name)-pad")
 
@@ -611,7 +628,14 @@ final class FlowE2ETests: XCTestCase {
         waitForSpeechToEnd(seconds: 7)
         contacts.buttons["kb.done"].tap()
         stopped = Date()
-        let typed = try waitForText(in: field, matching: expected, timeout: model.timeout)
+        XCTAssertTrue(contacts.buttons["kb.done"].waitForNonExistence(timeout: model.timeout))
+        XCTAssertTrue(contacts.buttons["kb.mic"].waitForExistence(timeout: model.timeout))
+        let typed = self.typed(field)
+        if pauseFixture != nil {
+            XCTAssertEqual(typed, exact)
+        } else {
+            XCTAssertTrue(matches(typed, expected), typed)
+        }
         print("E2E \(model.id) keyboard (\(Int(Date().timeIntervalSince(stopped))) s after ✓): \(typed)")
         screenshot("model-\(name)-keyboard")
     }
