@@ -3,9 +3,8 @@ import XCTest
 
 /// Dictating into a `DictationStream`: the text while you speak, the final text, cancelling and the time limit.
 final class StreamTests: XCTestCase {
-    /// The streaming model's text grows word by word as the audio comes. Kroko (a streaming Zipformer) decodes 1.28 s
-    /// of audio at a time (its encoder's `decode_chunk_len` is 128 frames of 10 ms), so the text gains a few words
-    /// about every 1.28 s, and a phrase ends after 0.8 s of silence (sherpa-onnx endpoint rule 2, as on the Mac).
+    /// The live model's text grows word by word as the audio comes: Apple's dictation model gives the words so far
+    /// several times a second and settles them as it finalizes them. (On an iPhone: it doesn't run in the Simulator.)
     func testTheLiveModelTypesWordByWord() async throws {
         let model = SpeechModelCatalog.englishLive
         let engine = try await loadedEngine(model)
@@ -18,12 +17,9 @@ final class StreamTests: XCTestCase {
         XCTAssertLessThan(first.seconds, 2.5)
         let distinct = Set(snapshots.map(\.partialText)).count
         Metrics.record(model.id, "stream.distinctPartials", Double(distinct))
-        // 38.5 s of speech in 1.28 s chunks: about 30 updates.
-        XCTAssertGreaterThanOrEqual(distinct, 20, "the text should change with every chunk of audio")
+        // 38.5 s of speech: the words so far change many times.
+        XCTAssertGreaterThanOrEqual(distinct, 20, "the text should change as the words come")
         assertFinishedPhrasesOnlyGrow(snapshots)
-
-        // The clip's pauses are 0.9 s, just over the 0.8 s an endpoint needs, so only some of them end a phrase.
-        XCTAssertGreaterThanOrEqual(try XCTUnwrap(snapshots.last).finishedPhrases.count, 1, "pauses end phrases")
 
         // Word counts rise steadily: no long silences in the text while there's speech.
         let counts = snapshots.map { WordErrorRate.words($0.partialText).count }
@@ -46,7 +42,7 @@ final class StreamTests: XCTestCase {
             seen.append(stream.partialText)
         }
 
-        // 4.2 s of speech in 1.28 s chunks.
+        // 4.2 s of speech: the words so far change more than once.
         XCTAssertGreaterThanOrEqual(Set(seen.filter { !$0.isEmpty }).count, 2, "\(seen)")
         XCTAssertEqual(stream.recordedSeconds, clip.seconds, accuracy: 0.001)
         let text = try await stream.finish()

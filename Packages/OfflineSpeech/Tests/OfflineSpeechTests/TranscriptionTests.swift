@@ -70,7 +70,7 @@ final class EnglishTranscriptionTests: XCTestCase {
             XCTAssertTrue(run.value.text.hasSuffix("."), run.value.text)
         }
 
-        // Long audio is read in pieces cut at pauses (the streaming model finds its own pauses).
+        // Long audio is read in pieces cut at pauses (the live model settles its own phrases).
         let phrases = try await engine.transcribeResult(
             samples: long.samples, sampleRate: long.sampleRate, options: TranscriptionOptions()).phrases
         XCTAssertGreaterThanOrEqual(phrases.count, 2, "\(phrases)")

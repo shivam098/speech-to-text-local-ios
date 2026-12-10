@@ -10,7 +10,7 @@ DictationFormatter and smart formatting. The library is `OfflineSpeech`, for iOS
 | `SpeechModel` | id | Label (as on the Mac) | Engine | Size | Set |
 |---|---|---|---|---|---|
 | `englishFast` (english, fast) | en-parakeet-110m | English | NVIDIA Parakeet TDT 110M, int8, sherpa-onnx | 136 MB | small |
-| `englishLive` (english, live) | en-kroko-live | English, live (types as you speak) | Kroko streaming Zipformer + punctuation model, sherpa-onnx; `streamsWordByWord` | 79 MB | small |
+| `englishLive` (english, live) | en-apple-live | English, live (types as you speak) | Apple's on-device dictation model (`DictationTranscriber` with `SpeechAnalyzer`, iOS 26+); `streamsWordByWord` | — (part of iOS) | — |
 | `englishAccurate` (english, accurate) | en-parakeet-0.6b | English, accurate (slower; needs 6 GB+ memory) | Parakeet TDT 0.6B v2, int8, sherpa-onnx | 661 MB | all |
 | `hindiEnglishFast` (hindiEnglish, fast; also hindiEnglish + live) | hinglish-swift | Hindi + English (typed in Roman letters) | Whisper base fine-tune (Oriserve Hindi2Hinglish Swift), q8_0, whisper.cpp | 82 MB | small |
 | `hindiEnglishAccurate` (hindiEnglish, accurate) | hinglish-apex | Hindi + English, accurate (much slower; needs 8 GB+ memory) | Whisper large-v3-turbo fine-tune (Hindi2Hinglish Apex), q8_0, whisper.cpp; vocabulary prompt | 874 MB | all |
@@ -72,9 +72,8 @@ targets:
 - Keyboard extensions get about 48–70 MB of memory, which is less than any model needs. The keyboard should hand
   dictation to the app (audio in the background) and not link this package itself.
 - Ship `OfflineSpeechNotices.text` on an acknowledgements screen. It holds the licences of the engines, ONNX Runtime's
-  third-party notices and model-specific terms. In particular, Banafo describes the bundled older Kroko ONNX
-  weights as non-commercial only; the newer CC BY-SA `.data` weights are not bundled. The separate punctuation
-  files remain Apache-2.0. No App Store redistribution clearance is established.
+  third-party notices and model-specific terms. English, live bundles nothing: it uses Apple's dictation model,
+  part of iOS.
 
 ## API
 
@@ -195,10 +194,13 @@ public enum OfflineSpeechNotices { public static var files: [URL]; public static
 ### Streaming from the microphone
 
 Call `accept(_:sampleRate:)` from the audio tap. It copies the samples and wakes the engine's queue, and never blocks.
-- **English, live (Kroko)** updates `partialText` word by word as the audio arrives. The model decodes 1.28 s of audio
-  at a time (its encoder's chunk is 128 frames of 10 ms), so the text gains a few words about every 1.28 s.
-  - A phrase ends after 0.8 s of silence (sherpa-onnx's endpoint rules, as on the Mac).
-  - `finish()` returns almost at once.
+- **English, live (Apple's dictation model, iOS 26+)** updates `partialText` word by word as the audio arrives.
+  - Phrases are settled as the model finalizes them; the app's recorder also ends a stream at each 0.7 s pause.
+  - `finish()` waits for the model to settle the last words (well under 0.2 s on the test clips), at most 15 s.
+  - Loading finds the English for the device's region (en_IN, en_GB, …, else en_US). If iOS doesn't have that model
+    yet, it asks iOS to install it (once, from Apple); without a connection, loading fails with a message.
+  - The model doesn't run in the Simulator: its tests skip there and run on an iPhone. SpeechAnalyzer never sends
+    audio to Apple's servers and needs no speech recognition permission.
 - **Other models, with `liveTyping` on (the default):** a 0.7 s pause ends a phrase.
   - Each phrase is transcribed once at final quality and appended to `finishedPhrases`.
   - The current phrase is read again every 0.5 s of speech for `partialText`.
@@ -246,11 +248,11 @@ These come from the test suite in the iOS 26.5 Simulator on an Apple M1 Max (8 p
 | Model | Load | RTF, 4.2 s sentence | RTF, 38.5 s talk with pauses | RTF, 48 kHz input | Wait at the end, stream |
 |---|---|---|---|---|---|
 | English (Parakeet 110M) | 0.74 s | 0.027 | 0.026 | 0.092 | 0.05 s (38.5 s talk); 0.61 s without live typing |
-| English, live (Kroko) | 1.4 s | 0.037 | 0.026 | 0.040 | 0.07 s (38.5 s talk) |
 | English, accurate (Parakeet 0.6B) | 1.9 s | 0.135 | 0.070 | 0.067 | — |
 | Hindi + English (Whisper Swift), CPU | 0.15 s | 0.18 on a 6.8 s Hindi sentence | — | — | 0.98 s (6.8 s sentence) |
 | Hindi + English, accurate (Whisper Apex), CPU | 1.4 s | 4.4 on a 6.8 s Hindi sentence | — | — | 17 s (6.8 s sentence) |
 
+- English, live isn't here: Apple's dictation model doesn't run in the Simulator.
 - Each load is that model's first in the test run, with its files already in the file cache from earlier runs. A cold
   read of the 0.6B model from disk once took 23 s under heavy load.
 - ggml's setup is in none of these loads (the first test does it). Without Metal, as in the Simulator, it takes under

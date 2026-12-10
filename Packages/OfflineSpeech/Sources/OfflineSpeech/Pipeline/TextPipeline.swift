@@ -20,7 +20,7 @@ struct TextPipeline: Sendable {
     init(_ options: TranscriptionOptions, _ spec: ModelSpec) {
         words = Vocabulary.parse(options.vocabulary.joined(separator: "\n"))
         prompt = spec.promptVocabulary ? Vocabulary.prompt(words) : nil
-        streaming = spec.engine == .streaming
+        streaming = spec.engine.isLive
         smartFormatting = options.smartFormatting
         formatter = DictationFormatter(
             DictationOptions(

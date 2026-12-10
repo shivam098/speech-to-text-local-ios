@@ -24,6 +24,36 @@ extension Recognizer {
     }
 }
 
+/// A model that hears the audio as it's recorded (English, live): a session gives the text so far while you speak,
+/// instead of reading a whole piece of audio at once.
+protocol LiveRecognizer: Recognizer {
+    /// Speech queue: a new dictation. Close it (or call `LiveSession.finish`) when done. Throws `SpeechError.closed`
+    /// once the model is closed.
+    func startSession() throws -> any LiveSession
+}
+
+/// One dictation on a `LiveRecognizer`. `accept` and `finish` run on the speech queue; `finished` and `partial` can be
+/// read from any thread.
+protocol LiveSession: AnyObject {
+    /// Phrases the model has settled, in order. Only ever grows.
+    var finished: [String] { get }
+
+    /// The words still being spoken, still changing.
+    var partial: String { get }
+
+    /// Adds 16 kHz audio (`Decoding.liveChunkSamples` at a time) and returns the text so far.
+    @discardableResult
+    func accept(_ chunk: [Float]) -> String
+
+    /// Hears the audio to its end and returns every phrase in order. The session can't be used afterwards; calling it
+    /// again returns the same phrases.
+    @discardableResult
+    func finish() -> [String]
+
+    /// Stops without hearing the rest (cancel). Safe to call twice.
+    func close()
+}
+
 /// Why a model couldn't be loaded or run.
 enum SpeechError: Error, Equatable, LocalizedError {
     /// A file isn't there (C#'s FileNotFoundException): the message, and the path or name of the file.

@@ -25,8 +25,8 @@ public struct SpeechModel: Identifiable, Hashable, Codable, Sendable {
     /// The size of the model's own files in bytes (without the 0.9 MB voice activity model).
     public let approxBytes: Int64
 
-    /// Text comes back word by word while you speak (the streaming model); other models re-read the newest audio
-    /// every half second.
+    /// Text comes back word by word while you speak (the live model); other models re-read the newest audio every
+    /// half second.
     public let streamsWordByWord: Bool
 
     init(
@@ -51,9 +51,9 @@ public struct SpeechModel: Identifiable, Hashable, Codable, Sendable {
     /// with `ProcessInfo.processInfo.physicalMemory`.
     public var recommendedMemoryGB: Int? { spec?.recommendedMemoryGB }
 
-    /// The model uses the Silero voice activity model to cut long audio at pauses and to skip silence. The streaming
-    /// model finds pauses itself.
-    public var needsVAD: Bool { spec.map { $0.engine != .streaming } ?? false }
+    /// The model uses the Silero voice activity model to cut long audio at pauses and to skip silence. The live model
+    /// hears the audio as it comes and needs none.
+    public var needsVAD: Bool { spec.map { !$0.engine.isLive } ?? false }
 
     /// Words from `TranscriptionOptions.vocabulary` are given to the model as a prompt, not only corrected afterwards
     /// (the accurate Hindi + English model, as on the Mac).
@@ -67,7 +67,7 @@ public enum SpeechModelCatalog {
     /// NVIDIA Parakeet TDT 110M (sherpa-onnx).
     public static let englishFast = ModelSpec.englishFast.model
 
-    /// Kroko streaming Zipformer with punctuation (sherpa-onnx): types as you speak.
+    /// Apple's on-device dictation model (iOS 26 and later; part of iOS, not the app): types as you speak.
     public static let englishLive = ModelSpec.englishLive.model
 
     /// NVIDIA Parakeet TDT 0.6B v2 (sherpa-onnx).
@@ -101,9 +101,14 @@ public enum SpeechModelCatalog {
     public static func model(id: String) -> SpeechModel? { ModelSpec.byID[id]?.model }
 
     /// Whether `requiredFiles` are all in `directory` with their exact sizes (a quick check; the scripts verify
-    /// SHA-256 when they fetch and bundle the files). False for a model that isn't in the catalog.
+    /// SHA-256 when they fetch and bundle the files). For the live model, which is part of iOS, whether this iOS has
+    /// it (iOS 26 and later). False for a model that isn't in the catalog.
     public static func isInstalled(_ model: SpeechModel, in directory: URL) -> Bool {
-        guard model.spec != nil else { return false }
+        guard let spec = model.spec else { return false }
+        if spec.engine == .appleDictation {
+            return ModelSpec.appleDictationAvailable
+        }
+
         return model.requiredFiles.allSatisfy { ModelSpec.hasFile($0, in: directory) }
     }
 
@@ -137,7 +142,13 @@ public enum SpeechModelCatalog {
 
 /// The engine that runs a model.
 enum EngineKind: Sendable {
-    case whisper, parakeet, streaming
+    case whisper, parakeet
+
+    /// Apple's on-device dictation model (`AppleDictationRecognizer`): part of iOS, not files in the app.
+    case appleDictation
+
+    /// Hears the audio as it comes and gives the text word by word (English, live).
+    var isLive: Bool { self == .appleDictation }
 }
 
 /// One file of a model: where it goes in the models directory, its SHA-256 and size, and where it's downloaded from.
@@ -150,7 +161,8 @@ struct ModelFileSpec: Equatable, Sendable {
 }
 
 /// A model as ThumbFree's `ModelCatalog` (thumbfree-mac Sources/ThumbFreeCore/Models.swift) describes it: the same
-/// ids, labels, files, hashes and download URLs.
+/// ids, labels, files, hashes and download URLs. English, live is the exception: Apple's dictation model, built into
+/// iOS, instead of ThumbFree's bundled streaming model.
 struct ModelSpec: Sendable {
     let id: String
     let label: String
@@ -164,17 +176,28 @@ struct ModelSpec: Sendable {
     var model: SpeechModel {
         SpeechModel(
             id: id, label: label, language: language, tier: tier, approxBytes: files.reduce(0) { $0 + $1.bytes },
-            streamsWordByWord: engine == .streaming)
+            streamsWordByWord: engine.isLive)
     }
 
     /// The longest piece of audio the model gets at once: 14 s for Whisper (its encoder window as set up here), 30 s
     /// for Parakeet.
     var maxPieceSamples: Int { engine == .whisper ? Decoding.maxPieceSamples : Decoding.sampleRate * 30 }
 
-    /// Where a sherpa-onnx model's files are (they share a folder); a Whisper model is its one file.
+    /// Where a sherpa-onnx model's files are (they share a folder); a Whisper model is its one file. A model with no
+    /// files (the live model) has `directory`.
     func path(in directory: URL) -> URL {
-        let first = directory.appendingPathComponent(files[0].path)
+        guard let file = files.first else { return directory }
+        let first = directory.appendingPathComponent(file.path)
         return engine == .whisper ? first : first.deletingLastPathComponent()
+    }
+
+    /// iOS 26 and later have Apple's on-device dictation model for apps (`SpeechAnalyzer`).
+    static var appleDictationAvailable: Bool {
+        if #available(iOS 26.0, *) {
+            return true
+        }
+
+        return false
     }
 
     static func hasFile(_ path: String, in directory: URL) -> Bool {
@@ -214,37 +237,12 @@ struct ModelSpec: Sendable {
         ])
 
     static let englishLive = ModelSpec(
-        id: "en-kroko-live",
+        id: "en-apple-live",
         label: "English, live (types as you speak)",
         language: .english,
         tier: .live,
-        engine: .streaming,
-        files: [
-            ModelFileSpec(
-                path: "kroko-en-live/encoder.onnx",
-                sha256: "d4881c57449d581e0770fd53fa66c2fdc6cd167d92ece7c715e603defc96d9d4", bytes: 70_092_599,
-                url: "\(thumbfree)/models-kroko-en-live-1/encoder.onnx"),
-            ModelFileSpec(
-                path: "kroko-en-live/decoder.onnx",
-                sha256: "455ba38466fce8d5a57e7db68a323b684079ca4d9e1dd93a740d9b2429aae3b1", bytes: 617_488,
-                url: "\(thumbfree)/models-kroko-en-live-1/decoder.onnx"),
-            ModelFileSpec(
-                path: "kroko-en-live/joiner.onnx",
-                sha256: "d406f616736350e2a7df3e39398b78eb2fc1a2ca6973a19d3853fa3227e25b52", bytes: 336_817,
-                url: "\(thumbfree)/models-kroko-en-live-1/joiner.onnx"),
-            ModelFileSpec(
-                path: "kroko-en-live/tokens.txt",
-                sha256: "396dbeb5f4858875690716084f54e90d339679d0ba3e6b5b584f3d7589254d2d", bytes: 6_310,
-                url: "\(thumbfree)/models-kroko-en-live-1/tokens.txt"),
-            ModelFileSpec(
-                path: "kroko-en-live/punct.int8.onnx",
-                sha256: "9d611f445fe4a46186080fe161be6059d87d72eb88d3a8cb00c1a06e83a6067e", bytes: 7_490_500,
-                url: "\(thumbfree)/models-kroko-en-live-1/punct.int8.onnx"),
-            ModelFileSpec(
-                path: "kroko-en-live/punct-bpe.vocab",
-                sha256: "e118b7ad88c54db562517df49e1cffd4836d166c34fb190fd311d7f34eb238f5", bytes: 149_430,
-                url: "\(thumbfree)/models-kroko-en-live-1/punct-bpe.vocab"),
-        ])
+        engine: .appleDictation,
+        files: [])
 
     static let englishAccurate = ModelSpec(
         id: "en-parakeet-0.6b",
@@ -300,7 +298,7 @@ struct ModelSpec: Sendable {
         recommendedMemoryGB: 8,
         promptVocabulary: true)
 
-    /// Silero VAD v6.2.0 for whisper.cpp, used with every model but the streaming one.
+    /// Silero VAD v6.2.0 for whisper.cpp, used with every model but the live one.
     static let vad = ModelFileSpec(
         path: "ggml-silero-v6.2.0.bin",
         sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987", bytes: 885_098,

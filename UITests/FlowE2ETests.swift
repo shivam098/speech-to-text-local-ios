@@ -520,7 +520,7 @@ final class FlowE2ETests: XCTestCase {
         let notices = app.textViews["acknowledgements.text"]
         XCTAssertTrue(notices.waitForExistence(timeout: 10), "no Acknowledgements")
         let text = notices.value as? String ?? ""
-        for name in ["whisper.cpp", "sherpa-onnx", "ONNX Runtime", "Parakeet", "Kroko", "Hindi2Hinglish", "Silero"] {
+        for name in ["whisper.cpp", "sherpa-onnx", "ONNX Runtime", "Parakeet", "Hindi2Hinglish", "Silero"] {
             XCTAssertTrue(text.contains(name), "the notices don't mention \(name)")
         }
 
@@ -535,7 +535,11 @@ final class FlowE2ETests: XCTestCase {
     }
 
     func testModel2EnglishLive() throws {
+        #if targetEnvironment(simulator)
+        throw XCTSkip("English, live is Apple's on-device dictation model, which doesn't run in the Simulator: test it on an iPhone.")
+        #else
         try dictate(with: .englishLive)
+        #endif
     }
 
     func testModel3EnglishAccurate() throws {

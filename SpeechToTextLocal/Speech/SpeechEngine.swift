@@ -27,7 +27,7 @@ protocol SpeechEngine: AnyObject, Sendable {
     /// Shown in the app ("Offline models").
     var name: String { get }
     var models: [SpeechModelInfo] { get }
-    /// The model's files ship inside the app.
+    /// The model's files ship inside the app (English, live: this iOS has Apple's dictation model).
     func isInstalled(_ model: SpeechModelInfo) -> Bool
     /// Throws `SpeechEngineError.cancelled` when the task is cancelled or an `unload()` comes first.
     func load(_ model: SpeechModelInfo, allowGPU: Bool) async throws

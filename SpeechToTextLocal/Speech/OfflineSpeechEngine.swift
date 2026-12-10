@@ -2,8 +2,9 @@ import DictationKit
 import Foundation
 import OfflineSpeech
 
-/// The offline models (`OfflineSpeech`), every one of them bundled in the app. The only file that imports the engine:
-/// it re-ports some of ThumbFree's text types, so it must not meet ThumbFreeCore in one file.
+/// The offline models (`OfflineSpeech`): bundled in the app, except English, live (Apple's dictation model, part of
+/// iOS). The only file that imports the engine: it re-ports some of ThumbFree's text types, so it must not meet
+/// ThumbFreeCore in one file.
 final class OfflineSpeechEngine: SpeechEngine, @unchecked Sendable {
     let name = "Offline models"
     private let engine = DictationEngine()

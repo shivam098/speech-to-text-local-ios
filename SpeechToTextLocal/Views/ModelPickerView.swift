@@ -2,7 +2,8 @@ import DictationKit
 import SwiftUI
 
 /// The speech models, as on the Mac: English (fast, live, accurate) and Hindi + English (fast, accurate), each
-/// language remembering its own choice. All of them ship inside the app, so dictation works offline from the start.
+/// language remembering its own choice. English, live is Apple's dictation model, part of iOS; the others ship inside
+/// the app, so dictation works offline from the start.
 struct ModelPickerView: View {
     @EnvironmentObject private var flow: FlowController
 
@@ -35,7 +36,7 @@ struct ModelPickerView: View {
 
             Section {
                 LabeledContent("Engine", value: flow.engine.name)
-                Text("The models are part of the app: nothing is downloaded and dictation audio stays on this device. In the app, the Hindi + English models use the GPU; the keyboard's dictations run while the app is in the background, where iOS allows only the CPU, so they're slower.")
+                Text("English, live uses Apple's on-device dictation model, part of iOS 26 and later; the other models are part of the app. Dictation audio stays on this device. In the app, the Hindi + English models use the GPU; the keyboard's dictations run while the app is in the background, where iOS allows only the CPU, so they're slower.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -75,12 +76,12 @@ struct ModelPickerView: View {
                 Spacer()
                 VStack(alignment: .trailing, spacing: 3) {
                     if let model {
-                        Text(model.sizeText)
+                        Text(model.approxBytes > 0 ? model.sizeText : "Part of iOS")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
 
-                    Text(installed ? "Built in" : "Missing")
+                    Text(installed ? "Built in" : (model?.approxBytes == 0 ? "Needs iOS 26" : "Missing"))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(installed ? Color.green : Color.orange)
                 }

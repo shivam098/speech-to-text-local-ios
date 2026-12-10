@@ -24,7 +24,7 @@ public struct FlowSettings: Equatable, Sendable {
 
     /// English or Hindi + English (typed in Roman letters).
     public var language: SpeechLanguage = .english
-    /// English: fast (Parakeet 110M), live (Kroko streaming) or accurate (Parakeet 0.6B).
+    /// English: fast (Parakeet 110M), live (Apple's on-device dictation model) or accurate (Parakeet 0.6B).
     public var englishTier: SpeechTier = .fast
     /// Hindi + English: fast (Whisper base) or accurate (Apex).
     public var hindiEnglishTier: SpeechTier = .fast

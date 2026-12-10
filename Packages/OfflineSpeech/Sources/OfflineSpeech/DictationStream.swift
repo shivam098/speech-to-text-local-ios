@@ -57,7 +57,7 @@ public final class DictationStream: @unchecked Sendable {
     private var base = 0
     private var lastPass = 0
     private var resampler: Resampler?
-    private var session: StreamingRecognizer.Session?
+    private var session: (any LiveSession)?
     private var phrases: [String] = []
     private var preview: DictationPreview?
     private var previewFailed = false
@@ -204,12 +204,12 @@ public final class DictationStream: @unchecked Sendable {
 
     // MARK: Speech queue
 
-    /// Starts the dictation: the streaming model's session, or the re-reading for the others.
+    /// Starts the dictation: the live model's session, or the re-reading for the others.
     func open() throws {
         guard let loaded else { throw DictationError.cancelled }
         defer { opened = true }
-        if let streaming = loaded.recognizer as? StreamingRecognizer {
-            session = try streaming.startSession()
+        if let live = loaded.recognizer as? LiveRecognizer {
+            session = try live.startSession()
             return
         }
 
@@ -313,9 +313,9 @@ public final class DictationStream: @unchecked Sendable {
         return fresh
     }
 
-    /// Gives the streaming session new audio, 100 ms at a time, and takes its phrases.
-    private func feed(_ session: StreamingRecognizer.Session, _ samples: [Float]) {
-        let size = StreamingRecognizer.chunkSamples
+    /// Gives the live session new audio, 100 ms at a time, and takes its phrases.
+    private func feed(_ session: any LiveSession, _ samples: [Float]) {
+        let size = Decoding.liveChunkSamples
         for start in stride(from: 0, to: samples.count, by: size) {
             session.accept(Array(samples[start..<min(samples.count, start + size)]))
         }

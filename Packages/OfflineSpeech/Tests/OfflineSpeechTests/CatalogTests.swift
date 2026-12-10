@@ -63,8 +63,8 @@ final class CatalogTests: XCTestCase {
         }
     }
 
-    /// A model is installed when its files and (for all but the streaming model) the voice activity model are there
-    /// with their sizes.
+    /// A model is installed when its files and (for all but the live model) the voice activity model are there with
+    /// their sizes. The live model is part of iOS 26 and later: it has no files.
     func testIsInstalledChecksEveryFileAndItsSize() throws {
         let directory = try temporaryDirectory()
         let swift = SpeechModelCatalog.hindiEnglishFast
@@ -76,11 +76,13 @@ final class CatalogTests: XCTestCase {
         try placeholders(for: [SpeechModelCatalog.voiceActivityFile], in: directory)
         XCTAssertTrue(SpeechModelCatalog.isInstalled(swift, in: directory))
 
-        // The streaming model doesn't need the voice activity model.
+        // The live model needs no files and no voice activity model.
         XCTAssertFalse(live.needsVAD)
-        try placeholders(for: live.files, in: directory)
-        XCTAssertTrue(SpeechModelCatalog.isInstalled(live, in: directory))
-        XCTAssertEqual(SpeechModelCatalog.installed(in: directory), [live, swift])
+        XCTAssertEqual(live.files, [])
+        XCTAssertEqual(live.approxBytes, 0)
+        XCTAssertEqual(SpeechModelCatalog.isInstalled(live, in: directory), ModelSpec.appleDictationAvailable)
+        XCTAssertEqual(
+            SpeechModelCatalog.installed(in: directory), ModelSpec.appleDictationAvailable ? [live, swift] : [swift])
 
         // A file of the wrong size (an interrupted copy) isn't installed.
         let vad = directory.appendingPathComponent(SpeechModelCatalog.voiceActivityFile)
@@ -88,7 +90,7 @@ final class CatalogTests: XCTestCase {
         try handle.truncate(atOffset: 1000)
         try handle.close()
         XCTAssertFalse(SpeechModelCatalog.isInstalled(swift, in: directory))
-        XCTAssertTrue(SpeechModelCatalog.isInstalled(live, in: directory))
+        XCTAssertEqual(SpeechModelCatalog.isInstalled(live, in: directory), ModelSpec.appleDictationAvailable)
 
         // A model that isn't in the catalog never is.
         let unknown = SpeechModel(
@@ -100,7 +102,9 @@ final class CatalogTests: XCTestCase {
         let directory = try temporaryDirectory()
         let engine = DictationEngine(modelsDirectory: directory)
         XCTAssertEqual(engine.modelsDirectory, directory)
-        XCTAssertEqual(engine.installedModels, [])
+        // Only the live model, which is part of iOS.
+        XCTAssertEqual(
+            engine.installedModels, ModelSpec.appleDictationAvailable ? [SpeechModelCatalog.englishLive] : [])
 
         do {
             try await engine.load(SpeechModelCatalog.englishFast, allowGPU: true)
@@ -130,8 +134,8 @@ final class CatalogTests: XCTestCase {
         XCTAssertTrue(OfflineSpeechNotices.text.contains("Apache License"))
         let modelFile = try XCTUnwrap(OfflineSpeechNotices.files.first { $0.lastPathComponent == "models-NOTICE.txt" })
         let modelNotice = try String(contentsOf: modelFile, encoding: .utf8)
-        XCTAssertTrue(modelNotice.contains("older .onnx weights remain non-commercial only"))
-        XCTAssertTrue(modelNotice.contains("Banafo/Kroko-ASR/blob/de5691bd6bc42533dd620fca38ee09edb96b8e29/README.md#L22"))
+        XCTAssertTrue(modelNotice.contains("\"English, live\" uses Apple's on-device dictation model, which is part of iOS"))
+        XCTAssertFalse(modelNotice.contains("Kroko"), "English, live bundles no third-party model")
 
         let versions = DictationEngine.engineVersions
         // The v1.9.5 tag's commit; whisper.cpp's CI builds call themselves "-dev" (see scripts/fetch-engines.sh).

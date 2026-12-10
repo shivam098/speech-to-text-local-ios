@@ -37,8 +37,15 @@ enum TestFiles {
     /// OFFLINE_SPEECH_REQUIRE_MODELS=1: a missing model or clip fails the test instead of skipping it.
     static let required = environment["OFFLINE_SPEECH_REQUIRE_MODELS"] == "1"
 
-    /// Skips the test (fails it when `required`) unless `model` is in `models`.
+    /// Skips the test (fails it when `required`) unless `model` is in `models`. The live model, Apple's dictation model,
+    /// doesn't run in the Simulator: its tests are skipped there even when `required`, and run on an iPhone.
     static func require(_ model: SpeechModel, file: StaticString = #filePath, line: UInt = #line) throws {
+        #if targetEnvironment(simulator)
+        if model == SpeechModelCatalog.englishLive {
+            throw XCTSkip("Apple's on-device dictation model (\(model.id)) doesn't run in the Simulator: run on an iPhone.")
+        }
+        #endif
+
         if !SpeechModelCatalog.isInstalled(model, in: models) {
             try missing("\(model.id) isn't in \(models.path): run scripts/fetch-models.sh", file: file, line: line)
         }

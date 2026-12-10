@@ -81,12 +81,13 @@ Everything goes through the App Group `group.com.speechtotextlocal.app`:
 
 ## Speech models
 
-The Mac app's options. They are all part of the app (about 1.8 GB): nothing is downloaded.
+The Mac app's options. English, live uses Apple's on-device dictation model, which is part of iOS 26 and later; the
+others are part of the app (about 1.75 GB). Recognition always runs on the iPhone.
 
 | Language | Option | Model (id) | Engine |
 |---|---|---|---|
 | English | Fast (default) | English (`en-parakeet-110m`) | Parakeet TDT 110M, sherpa-onnx |
-| English | Live | English, live (types as you speak) (`en-kroko-live`) | Kroko streaming Zipformer, sherpa-onnx |
+| English | Live | English, live (types as you speak) (`en-apple-live`) | Apple's on-device dictation model (`DictationTranscriber`), iOS 26+ |
 | English | Accurate | English, accurate (slower; needs 6 GB+ memory) (`en-parakeet-0.6b`) | Parakeet TDT 0.6B, sherpa-onnx |
 | Hindi + English | Fast (default) | Hindi + English (typed in Roman letters) (`hinglish-swift`) | Whisper base fine-tune, whisper.cpp |
 | Hindi + English | Accurate | Hindi + English, accurate (much slower; needs 8 GB+ memory) (`hinglish-apex`) | Whisper large-v3-turbo fine-tune, whisper.cpp |

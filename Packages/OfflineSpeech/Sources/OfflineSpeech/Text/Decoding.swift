@@ -6,4 +6,7 @@ enum Decoding {
     static let maxPieceSamples = sampleRate * 14
 
     static let finalAudioContext = 768
+
+    /// 100 ms: how much audio a live model gets at a time, as the app gives it while recording.
+    static let liveChunkSamples = sampleRate / 10
 }

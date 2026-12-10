@@ -74,6 +74,41 @@ final class AsyncGate: @unchecked Sendable {
     }
 }
 
+/// Async work run from the speech queue, which may block: Apple's speech APIs are async, the engines' calls aren't.
+/// Never call it from the main thread or from a task.
+enum AsyncBridge {
+    private final class Box<T>: @unchecked Sendable {
+        var result: Result<T, Error>?
+    }
+
+    /// Waits for `work`. With a `timeout`, gives up after that many seconds (cancelling the work) and throws.
+    static func wait<T>(timeout: TimeInterval? = nil, _ work: @escaping @Sendable () async throws -> T) throws -> T {
+        let done = DispatchSemaphore(value: 0)
+        let box = Box<T>()
+        let task = Task {
+            do {
+                box.result = .success(try await work())
+            } catch {
+                box.result = .failure(error)
+            }
+
+            done.signal()
+        }
+
+        if let timeout {
+            if done.wait(timeout: .now() + timeout) == .timedOut {
+                task.cancel()
+                throw SpeechError.invalidData("The speech model didn't answer in time.")
+            }
+        } else {
+            done.wait()
+        }
+
+        guard let result = box.result else { throw SpeechError.closed }
+        return try result.get()
+    }
+}
+
 /// C copies of strings for a C call that reads a configuration of `const char *` fields (sherpa-onnx copies what it
 /// needs), freed when `with` returns.
 final class CStrings {

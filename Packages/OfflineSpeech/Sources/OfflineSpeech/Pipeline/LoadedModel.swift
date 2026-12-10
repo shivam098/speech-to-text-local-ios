@@ -78,7 +78,7 @@ final class LoadedModel: @unchecked Sendable {
     /// Speech queue: loads `spec` from `directory`. Throws `DictationError.modelMissing` when a file is missing or has
     /// the wrong size, `.engineFailure` when an engine rejects it.
     static func load(_ spec: ModelSpec, from directory: URL, useGPU: Bool, threads: Int) throws -> LoadedModel {
-        let needed = spec.files.map(\.path) + (spec.engine == .streaming ? [] : [ModelSpec.vad.path])
+        let needed = spec.files.map(\.path) + (spec.engine.isLive ? [] : [ModelSpec.vad.path])
         for path in needed where !ModelSpec.hasFile(path, in: directory) {
             throw DictationError.modelMissing(directory.appendingPathComponent(path).path)
         }
@@ -86,7 +86,7 @@ final class LoadedModel: @unchecked Sendable {
         do {
             // ggml's setup for the Whisper model or the voice activity model, if this process hasn't had it: with Metal
             // only when the caller allows the GPU, so a load for the CPU never touches Metal.
-            if spec.engine != .streaming {
+            if !spec.engine.isLive {
                 Ggml.wait(metal: useGPU)
             }
 
@@ -100,11 +100,15 @@ final class LoadedModel: @unchecked Sendable {
                     useGPU: gpu)
             case .parakeet:
                 recognizer = try ParakeetRecognizer.load(spec.path(in: directory).path, threads: min(threads, 4))
-            case .streaming:
-                recognizer = try StreamingRecognizer.load(spec.path(in: directory).path, threads: threads)
+            case .appleDictation:
+                guard #available(iOS 26.0, *) else {
+                    throw SpeechError.invalidData("English, live needs iOS 26 or later. Choose English (fast).")
+                }
+
+                recognizer = try AppleDictationRecognizer.load()
             }
 
-            let detector = spec.engine == .streaming
+            let detector = spec.engine.isLive
                 ? nil : try SpeechDetector(modelPath: directory.appendingPathComponent(ModelSpec.vad.path).path)
             return LoadedModel(
                 spec: spec, directory: directory, recognizer: recognizer, detector: detector, threads: threads,
@@ -134,18 +138,18 @@ final class LoadedModel: @unchecked Sendable {
     }
 
     /// A whole recording (16 kHz) as phrases, the way the Mac reads what's left at the end of a dictation: cut at
-    /// pauses into pieces the model takes (14 s for Whisper, 30 s for Parakeet), each transcribed once. The streaming
-    /// model hears it all, 100 ms at a time.
+    /// pauses into pieces the model takes (14 s for Whisper, 30 s for Parakeet), each transcribed once. The live model
+    /// hears it all, 100 ms at a time.
     func phrases(_ samples: [Float], _ pipeline: TextPipeline, cancel: Flag) throws -> [String] {
-        if let streaming = recognizer as? StreamingRecognizer {
-            let session = try streaming.startSession()
+        if let live = recognizer as? LiveRecognizer {
+            let session = try live.startSession()
             defer { session.close() }
-            for start in stride(from: 0, to: samples.count, by: StreamingRecognizer.chunkSamples) {
+            for start in stride(from: 0, to: samples.count, by: Decoding.liveChunkSamples) {
                 if cancel.isSet {
                     throw DictationError.cancelled
                 }
 
-                session.accept(Array(samples[start..<min(samples.count, start + StreamingRecognizer.chunkSamples)]))
+                session.accept(Array(samples[start..<min(samples.count, start + Decoding.liveChunkSamples)]))
             }
 
             return session.finish().map { pipeline.prepare($0, samples: 0) }

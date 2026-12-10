@@ -1,20 +1,7 @@
 Speech models used by OfflineSpeech. They are not part of the package: scripts/fetch-models.sh downloads them
 (pinned by SHA-256, see scripts/models.tsv) and scripts/bundle-models.sh copies them into the app, unmodified.
+"English, live" uses Apple's on-device dictation model, which is part of iOS; the app includes no files for it.
 
-- Kroko ASR English streaming Zipformer, by Banafo: "English, live". The bundled encoder.onnx, decoder.onnx,
-  joiner.onnx and tokens.txt match Banafo's en_encoder.onnx, en_decoder.onnx, en_joiner.onnx and en_tokens.txt:
-  https://huggingface.co/Banafo/Kroko-ASR/tree/de5691bd6bc42533dd620fca38ee09edb96b8e29
-  Banafo's September 2025 update says its older .onnx weights remain non-commercial only. Its CC BY-SA statement
-  applies to the newer .data models, not the .onnx weights included here:
-  https://huggingface.co/Banafo/Kroko-ASR/blob/de5691bd6bc42533dd620fca38ee09edb96b8e29/README.md#L22
-  The downstream 2025-08-06 rehost and release notice do not establish a different license or App Store
-  redistribution clearance. No such clearance is claimed.
-  Rehost: https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06
-  Downstream notice: https://github.com/shivam098/thumbfree-mac/releases/download/models-kroko-en-live-1/NOTICE.txt
-- Edge-Punct-Casing (https://huggingface.co/frankyoujian/Edge-Punct-Casing): punctuation and casing for
-  "English, live". Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). From frankyoujian,
-  via sherpa-onnx; model.int8.onnx and bpe.vocab are renamed punct.int8.onnx and punct-bpe.vocab, with no change
-  to their contents.
 - NVIDIA Parakeet TDT CTC 110M (https://huggingface.co/nvidia/parakeet-tdt_ctc-110m), TDT head, int8 ONNX export made
   by k2-fsa/sherpa-onnx: "English". Copyright NVIDIA Corporation. Source notice:
   https://github.com/shivam098/thumbfree-mac/releases/download/models-parakeet-110m-1/NOTICE.txt
@@ -39,7 +26,7 @@ Speech models used by OfflineSpeech. They are not part of the package: scripts/f
 - Silero VAD v6.2.0 (https://github.com/snakers4/silero-vad), in the ggml format from
   https://huggingface.co/ggml-org/whisper-vad: finding pauses in speech. MIT License below.
 
-The full Apache License, Version 2.0, applicable to Edge-Punct-Casing and the two Oriserve models is included in
+The full Apache License, Version 2.0, applicable to the two Oriserve models is included in
 the accompanying SherpaOnnxC-NOTICE.txt (first license text).
 
 ================================================================================
