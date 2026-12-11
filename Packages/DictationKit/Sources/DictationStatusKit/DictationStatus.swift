@@ -24,6 +24,8 @@ public struct DictationStatus: Codable, Hashable, Sendable {
 
     /// A control read longer than this after the app's last word shows off: the app was killed or suspended.
     public static let staleAfter: TimeInterval = 10
+    /// While a session is on, the app renews its status this often (half of `staleAfter`), not at every heartbeat.
+    public static let renewAfter: TimeInterval = staleAfter / 2
 
     public var sessionID: UUID?
     public var display: Display
@@ -31,6 +33,9 @@ public struct DictationStatus: Codable, Hashable, Sendable {
     public var micOn: Bool
     public var sessionStartedAt: Date?
     public var dictationStartedAt: Date?
+    /// When an idle session turns the microphone off by itself (none while dictating). The Live Activity shows it as a
+    /// fixed time, so nothing on screen changes every second while the session waits.
+    public var expiresAt: Date?
     public var language: SpeechLanguage
     public var modelLabel: String
     /// Why the session is paused or ended ("Paused: another app is using the microphone.").
@@ -43,6 +48,7 @@ public struct DictationStatus: Codable, Hashable, Sendable {
         micOn: Bool = false,
         sessionStartedAt: Date? = nil,
         dictationStartedAt: Date? = nil,
+        expiresAt: Date? = nil,
         language: SpeechLanguage = .english,
         modelLabel: String = "",
         message: String? = nil,
@@ -53,6 +59,7 @@ public struct DictationStatus: Codable, Hashable, Sendable {
         self.micOn = micOn
         self.sessionStartedAt = sessionStartedAt
         self.dictationStartedAt = dictationStartedAt
+        self.expiresAt = expiresAt
         self.language = language
         self.modelLabel = modelLabel
         self.message = message
@@ -102,7 +109,7 @@ public struct DictationStatus: Codable, Hashable, Sendable {
         case .starting:
             return "Turning the microphone on…"
         case .ready:
-            return "Dictate with the Speech To Text Local keyboard in any app."
+            return "Dictate with the ThumbFree keyboard in any app."
         case .listening:
             return "Listening to your dictation."
         case .transcribing:
@@ -112,7 +119,7 @@ public struct DictationStatus: Codable, Hashable, Sendable {
         case .ending:
             return "The microphone is off. Writing the last dictation, then the session ends."
         case .dictatingInApp:
-            return "Dictating in Speech To Text Local."
+            return "Dictating in ThumbFree."
         }
     }
 

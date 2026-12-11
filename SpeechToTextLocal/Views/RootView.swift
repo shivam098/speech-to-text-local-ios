@@ -1,8 +1,9 @@
 import DictationKit
 import SwiftUI
 
-/// The app's tabs: the flow session, the dictation pad, History and Settings. The setup guide covers them until it's
-/// done, and comes back from Settings or a link.
+/// The app's tabs: the flow session (with My words), the dictation pad, History and Settings. The setup guide covers
+/// them until it's done, and comes back from Settings or a link. Opened by the keyboard's mic, the app shows only
+/// that it's listening and how to go back.
 struct RootView: View {
     @EnvironmentObject private var flow: FlowController
     @State private var tab: Tab = .flow
@@ -13,6 +14,14 @@ struct RootView: View {
 
     enum Tab: Hashable {
         case flow, pad, history, settings
+    }
+
+    /// What covers the tabs: one at a time, the keyboard's dictation first.
+    enum Cover: Identifiable {
+        case keyboardDictation
+        case setup
+
+        var id: Self { self }
     }
 
     var body: some View {
@@ -30,12 +39,18 @@ struct RootView: View {
                 .tabItem { Label("Settings", systemImage: "gearshape") }
                 .tag(Tab.settings)
         }
-        .fullScreenCover(isPresented: setupBinding) {
-            OnboardingView {
-                flow.updateSettings { $0.onboardingDone = true }
-                showSetup = false
+        .fullScreenCover(item: coverBinding) { cover in
+            switch cover {
+            case .keyboardDictation:
+                KeyboardDictationView()
+                    .environmentObject(flow)
+            case .setup:
+                OnboardingView {
+                    flow.updateSettings { $0.onboardingDone = true }
+                    showSetup = false
+                }
+                .environmentObject(flow)
             }
-            .environmentObject(flow)
         }
         .sheet(isPresented: clipboardBinding) {
             ClipboardDictationView()
@@ -54,7 +69,7 @@ struct RootView: View {
             case .history:
                 tab = .history
                 flow.pendingRoute = nil
-            case .startSession, .endSession:
+            case .startSession, .endSession, .keyboardDictation:
                 tab = .flow
             case .dictateToClipboard, nil:
                 break
@@ -62,10 +77,21 @@ struct RootView: View {
         }
     }
 
-    private var setupBinding: Binding<Bool> {
+    private var coverBinding: Binding<Cover?> {
         Binding(
-            get: { !flow.settings.onboardingDone || showSetup },
-            set: { if !$0 { showSetup = false } })
+            get: {
+                if case .keyboardDictation = flow.pendingRoute {
+                    return .keyboardDictation
+                }
+
+                return !flow.settings.onboardingDone || showSetup ? .setup : nil
+            },
+            set: { cover in
+                // Each cover closes itself through the flow (onboarding done, the listening screen's buttons).
+                if cover == nil {
+                    showSetup = false
+                }
+            })
     }
 
     private var clipboardBinding: Binding<Bool> {

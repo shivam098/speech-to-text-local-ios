@@ -110,9 +110,12 @@ actor EngineHost {
         prefersGPU && gpu.isAllowed && engine.isGPUAvailable
     }
 
-    /// The engine's one-time setup: with the GPU if the app is active at this moment, else for the CPU only. Does
-    /// nothing once done; calls while it runs wait for it.
-    func warmUp() async {
+    /// The engine's one-time setup (ggml, under the Hindi + English models and the voice activity model), done by the
+    /// first engine call that needs it: with the GPU only for a call that may use it now (`allowGPU`: a Hindi + English
+    /// dictation in the app, on screen), else for the CPU only. Not done just because the app came on screen: on an
+    /// iPhone, setting Metal up costs shader compiling, and a session's dictations run on the CPU in the background
+    /// anyway. Does nothing once done; calls while it runs wait for it.
+    func warmUp(allowGPU: Bool) async {
         if engine.isWarmedUp {
             return
         }
@@ -123,8 +126,7 @@ actor EngineHost {
         }
 
         let engine = self.engine
-        let gpu = self.gpu
-        let task = Task { await engine.warmUp(allowGPU: gpu.isAllowed) }
+        let task = Task { await engine.warmUp(allowGPU: allowGPU) }
         warming = task
         await task.value
         warming = nil
@@ -207,7 +209,7 @@ actor EngineHost {
 
     /// With the turn held: `model` loaded, for the GPU if it may be used now. Returns whether it runs on the GPU.
     private func ensureLoaded(_ model: SpeechModelInfo, prefersGPU: Bool) async throws -> Bool {
-        await warmUp()
+        await warmUp(allowGPU: prefersGPU && model.canUseGPU && gpu.isAllowed)
         var retries = 0
         while true {
             if Task.isCancelled {

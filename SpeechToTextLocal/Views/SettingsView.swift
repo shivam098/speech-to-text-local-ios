@@ -2,8 +2,8 @@ import DictationKit
 import SwiftUI
 import ThumbFreeCore
 
-/// The Mac's dictation settings: models, type as I speak, smart formatting, the word list, word fixes, snippets,
-/// History, and the session's idle timeout.
+/// The Mac's dictation settings: models, type as I speak, smart formatting, My words (also on the Flow tab), word
+/// fixes, snippets, History, and the session's idle timeout.
 struct SettingsView: View {
     @EnvironmentObject private var flow: FlowController
     @Binding var showSetup: Bool
@@ -44,7 +44,7 @@ struct SettingsView: View {
                     NavigationLink {
                         VocabularyView()
                     } label: {
-                        LabeledContent("Words I use often", value: "\(flow.settings.vocabulary.count)")
+                        LabeledContent("My words", value: "\(flow.settings.vocabulary.count)")
                     }
                     .accessibilityIdentifier("settings.vocabulary")
 
@@ -68,13 +68,13 @@ struct SettingsView: View {
                 } header: {
                     Text("Words")
                 } footer: {
-                    Text("Listed words are written exactly as listed, and given to the Hindi + English models as a hint.")
+                    Text("My words are written exactly as listed, and given to the Hindi + English models as a hint. They're on the Flow tab too.")
                 }
 
                 Section {
                     Picker("End session after", selection: binding(\.sessionIdleMinutes)) {
                         ForEach(FlowSettings.idleMinuteChoices, id: \.self) { minutes in
-                            Text(minutes == 60 ? "1 hour" : "\(minutes) minutes").tag(minutes)
+                            Text(FlowSettings.idleTitle(minutes)).tag(minutes)
                         }
                     }
                     .accessibilityIdentifier("settings.idle")
@@ -87,7 +87,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Session")
                 } footer: {
-                    Text("A session keeps the microphone on so the keyboard can dictate in any app; it ends after this long without a dictation. A dictation still going at the limit is finished and typed.")
+                    Text("The keyboard's mic turns the microphone on (opening ThumbFree if it's off). It stays on for your next dictation and turns off by itself after this long without one. A dictation still going at the limit is finished and typed.")
                 }
 
                 Section {
@@ -113,6 +113,21 @@ struct SettingsView: View {
                     #if DEBUG
                     LabeledContent("Test audio", value: AudioPipeline.testAudioURL?.lastPathComponent ?? "Off (microphone)")
                     #endif
+                } header: {
+                    HStack(spacing: 12) {
+                        AppIconImage(size: 40)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("ThumbFree")
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                            Text("Version \(Self.version)")
+                                .font(.caption)
+                        }
+                    }
+                    .textCase(nil)
+                    .padding(.bottom, 4)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("settings.about")
                 } footer: {
                     Text("Speech is turned into text on this device. Dictation does not send your audio to a server.")
                 }
@@ -130,7 +145,7 @@ struct SettingsView: View {
                     .accessibilityIdentifier("privacy.policy")
             }
             Section("Microphone and keyboard") {
-                Text("The app turns speech into text on this device. A voice session keeps the microphone active until you end the session or it times out.")
+                Text("The app turns speech into text on this device. A voice session keeps the microphone active until you end the session or it times out. The keyboard opens ThumbFree only when you tap its mic with the microphone off.")
                 Text("You can type without Full Access. Voice and History use Full Access so the keyboard can communicate with the app. Text you insert goes to the app you are typing in.")
             }
             Section("History and copies") {
@@ -160,7 +175,8 @@ struct SettingsView: View {
     }
 }
 
-/// "Words I use often": names and jargon, written the way they're listed. Picking what you do adds its words.
+/// My words: names and jargon, written the way they're listed (the Flow tab's list is the same). Picking what you do adds
+/// its words.
 struct VocabularyView: View {
     @EnvironmentObject private var flow: FlowController
     @State private var newWords = ""
@@ -211,7 +227,7 @@ struct VocabularyView: View {
                 }
             }
         }
-        .navigationTitle("Words I use often")
+        .navigationTitle("My words")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { EditButton() }
     }
@@ -219,8 +235,7 @@ struct VocabularyView: View {
     private var full: Bool { flow.settings.vocabulary.count >= Vocabulary.maxEntries }
 
     private func add() {
-        let words = newWords
-        flow.updateSettings { $0.vocabulary = Vocabulary.parse(($0.vocabulary + [words]).joined(separator: "\n")) }
+        flow.addWords(newWords)
         newWords = ""
     }
 

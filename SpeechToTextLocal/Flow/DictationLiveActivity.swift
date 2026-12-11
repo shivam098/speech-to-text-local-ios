@@ -79,7 +79,7 @@ final class DictationLiveActivity: LiveActivityPresenting {
         activity = nil
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             throw LiveActivityError(errorDescription:
-                "Live Activities are off for Speech To Text Local. Turn them on in Settings › Speech To Text Local.")
+                "Live Activities are off for ThumbFree. Turn them on in Settings › ThumbFree.")
         }
 
         do {
@@ -89,7 +89,7 @@ final class DictationLiveActivity: LiveActivityPresenting {
                 pushType: nil)
         } catch {
             throw LiveActivityError(errorDescription:
-                "Speech To Text Local couldn't show its Live Activity (\(error.localizedDescription)).")
+                "ThumbFree couldn't show its Live Activity (\(error.localizedDescription)).")
         }
     }
 

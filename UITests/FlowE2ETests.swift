@@ -149,26 +149,77 @@ final class FlowE2ETests: XCTestCase {
         screenshot("11-history")
     }
 
-    /// With the app gone, the keyboard types; only the user starting a session restores the mic.
-    func test5TypingUntilUserStartsSessionInApp() throws {
+    /// With the app gone (no session), the keys still type and the mic is there: it opens the app, which turns the
+    /// microphone on and starts listening at once, with no button to press. Back in Contacts (as with ◀︎), the keyboard
+    /// carries on with that dictation and types it at ✓; the session stays on, so the next tap dictates in place.
+    func test5TheMicOpensTheAppWhenNoSessionIsOn() throws {
         launchApp(audio: env["E2E_AUDIO_EN"])
         app.terminate()
 
         let field = newContactField()
         switchToOurKeyboard(in: contacts)
+        let mic = contacts.buttons["kb.mic"]
+        XCTAssertTrue(mic.waitForExistence(timeout: 15), "no mic without a session")
+        XCTAssertTrue(contacts.staticTexts["kb.micHint"].waitForExistence(timeout: 5), "no hint that the app opens")
+        XCTAssertFalse(contacts.staticTexts["kb.status"].label.localizedCaseInsensitiveContains("session"))
+        contacts.buttons["kb.mode"].tap()
         let key = contacts.buttons["kb.key.a"]
-        XCTAssertTrue(key.waitForExistence(timeout: 15), "the keyboard didn't return to typing")
-        XCTAssertTrue(contacts.staticTexts["kb.status"].label.contains("start a session in the app"))
+        XCTAssertTrue(key.waitForExistence(timeout: 5))
         key.tap()
         XCTAssertTrue(waitUntil { self.typed(field) == "a" })
+        contacts.buttons["kb.mode"].tap()
         XCTAssertEqual(app.state, .notRunning)
         screenshot("12-keyboard-no-session")
 
-        launchApp(audio: env["E2E_AUDIO_EN"])
-        startSession()
-        screenshot("13-session-started-in-app")
-        contacts.activate()
-        XCTAssertTrue(contacts.buttons["kb.mic"].waitForExistence(timeout: 15))
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        mic.tap()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20), "the keyboard's mic didn't open the app")
+        let title = app.staticTexts["handoff.title"]
+        XCTAssertTrue(
+            waitUntil(timeout: 30) { title.exists && title.label == "Listening — go back to your app" },
+            "the app didn't start listening: \(title.exists ? title.label : "no listening screen")")
+        XCTAssertFalse(app.buttons["session.start"].isHittable, "a Start button to press")
+        screenshot("13-app-listening-go-back")
+
+        goBack(to: contacts)
+        XCTAssertTrue(
+            contacts.descendants(matching: .any)["kb.timer"].waitForExistence(timeout: 15),
+            "the keyboard didn't carry on with the dictation")
+        screenshot("13b-keyboard-back-listening")
+        waitForSpeechToEnd(seconds: 6)
+        contacts.buttons["kb.done"].tap()
+        let typed = try waitForText(in: field, matching: expectation("E2E_EXPECT_EN", default: "testing|flow"))
+        print("E2E typed after the mic opened the app: \(typed)")
+        XCTAssertTrue(typed.hasPrefix("a"), typed)
+        XCTAssertFalse(contacts.buttons["kb.insertPending"].exists, "offered instead of typed")
+        screenshot("14-keyboard-typed-after-the-app-opened")
+
+        // The session is on now: the mic dictates in place, with no hint that the app opens.
+        XCTAssertTrue(mic.waitForExistence(timeout: 30))
+        XCTAssertTrue(waitUntil { !self.contacts.staticTexts["kb.micHint"].exists }, "the session didn't stay on")
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        XCTAssertTrue(waitUntil { !title.exists }, "the listening screen stayed after the dictation")
+        openTab("Flow")
+        XCTAssertTrue(waitForStatus("Session on"))
+    }
+
+    /// Back to the app being typed in: the status bar's ◀︎ breadcrumb if the simulator shows it, else the app switch.
+    private func goBack(to host: XCUIApplication) {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let candidates = [
+            app.statusBars.buttons.matching(NSPredicate(format: "identifier == 'breadcrumb' OR label BEGINSWITH 'Return to'")).firstMatch,
+            springboard.statusBars.buttons.matching(NSPredicate(format: "identifier == 'breadcrumb' OR label BEGINSWITH 'Return to'")).firstMatch,
+        ]
+        if let breadcrumb = candidates.first(where: { $0.exists && $0.isHittable }) {
+            breadcrumb.tap()
+            if host.wait(for: .runningForeground, timeout: 5) {
+                return
+            }
+        }
+
+        host.activate()
+        XCTAssertTrue(host.wait(for: .runningForeground, timeout: 10))
     }
 
     /// "Dictate to clipboard", the shortcut's link.
@@ -372,6 +423,12 @@ final class FlowE2ETests: XCTestCase {
 
         let shortcuts = XCUIApplication(bundleIdentifier: "com.apple.shortcuts")
         shortcuts.launch()
+        // A fresh simulator's Shortcuts (iOS 27) first shows "What's New in Shortcuts".
+        let whatsNew = shortcuts.buttons["Continue"]
+        if whatsNew.waitForExistence(timeout: 3) {
+            whatsNew.tap()
+        }
+
         let start = shortcut("Start dictation session", in: shortcuts)
         if !start.waitForExistence(timeout: 10) {
             // Shortcuts opens where it was left; the apps' shortcuts are under All Shortcuts.
@@ -505,6 +562,86 @@ final class FlowE2ETests: XCTestCase {
             let heading = safari.webViews.descendants(matching: .any)["Privacy policy"].firstMatch
             XCTAssertTrue(heading.waitForExistence(timeout: 30), "the published policy did not open")
         }
+    }
+
+    /// My words on the Flow tab, where a first-time user sees them: added there, a word is in Settings › My words (the
+    /// same list); changed and removed there, it's gone from both.
+    func testMyWordsOnTheFlowTab() throws {
+        launchApp()
+        openTab("Flow")
+        XCTAssertTrue(app.staticTexts["words.title"].waitForExistence(timeout: 5), "no My words on the Flow tab")
+        let field = app.textFields["words.new"]
+        for _ in 0..<5 where !field.isHittable { app.swipeUp() }
+        typeWithTheSystemKeyboard("Kubernetes", into: field)
+        app.buttons["words.add"].tap()
+        let word = app.buttons.matching(NSPredicate(format: "label == 'Kubernetes'")).firstMatch
+        XCTAssertTrue(word.waitForExistence(timeout: 5), "not added")
+        XCTAssertEqual(typed(field), "", "the field didn't clear")
+        field.typeText("\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "the keyboard stayed")
+        screenshot("27-my-words-flow-tab")
+
+        // Changed in place.
+        for _ in 0..<5 where !word.isHittable { app.swipeUp() }
+        word.tap()
+        let edit = app.alerts.textFields.firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 5), "no way to change the word")
+        edit.typeText(" Pods")
+        app.alerts.buttons["Save"].firstMatch.tap()
+        let changed = app.buttons.matching(NSPredicate(format: "label == 'Kubernetes Pods'")).firstMatch
+        XCTAssertTrue(changed.waitForExistence(timeout: 5), "not changed")
+        _ = app.keyboards.firstMatch.waitForNonExistence(timeout: 5)
+
+        openMyWordsInSettings()
+        XCTAssertTrue(app.staticTexts["Kubernetes Pods"].waitForExistence(timeout: 5), "not in Settings › My words")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        openTab("Flow")
+        let remove = app.buttons.matching(NSPredicate(format: "label == 'Remove Kubernetes Pods'")).firstMatch
+        for _ in 0..<5 where !remove.isHittable { app.swipeUp() }
+        remove.tap()
+        XCTAssertTrue(changed.waitForNonExistence(timeout: 5), "not removed")
+        openMyWordsInSettings()
+        XCTAssertFalse(app.staticTexts["Kubernetes Pods"].exists, "still in Settings › My words")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+    }
+
+    /// Settings › My words (iOS 26 leaves rows below the fold out of the accessibility tree: scrolled to first).
+    private func openMyWordsInSettings() {
+        openTab("Settings")
+        let row = app.buttons["settings.vocabulary"]
+        for _ in 0..<5 where !row.isHittable { app.swipeUp() }
+        row.tap()
+        XCTAssertTrue(app.navigationBars["My words"].waitForExistence(timeout: 5), "Settings › My words didn't open")
+    }
+
+    /// Types with the system keyboard (XCUITest can't type through ours), switching to it with 🌐 if ours is up.
+    private func typeWithTheSystemKeyboard(_ text: String, into field: XCUIElement) {
+        field.tap()
+        let ours = app.descendants(matching: .any)["kb.status"]
+        for _ in 0..<3 where ours.waitForExistence(timeout: 2) {
+            app.buttons["kb.globe"].tap()
+            _ = ours.waitForNonExistence(timeout: 3)
+        }
+
+        field.typeText(text)
+    }
+
+    /// Not a check of its own: holds an idle session (no dictation) with the app in the background for
+    /// `E2E_IDLE_SECONDS`, so its CPU can be sampled from outside (`top`); then checks the session is still on. Skipped
+    /// unless that's set.
+    func testZIdleSessionForSampling() throws {
+        guard let seconds = env["E2E_IDLE_SECONDS"].flatMap(UInt32.init) else {
+            throw XCTSkip("Only for sampling an idle session's CPU: set E2E_IDLE_SECONDS.")
+        }
+
+        launchApp(audio: env["E2E_AUDIO_EN"])
+        startSession()
+        XCUIDevice.shared.press(.home)
+        sleep(seconds)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        XCTAssertTrue(waitForStatus("Session on"), "the idle session didn't stay on")
     }
 
     /// Settings › Acknowledgements: the engines' versions and the engines' and models' licence notices.
@@ -833,7 +970,8 @@ final class FlowE2ETests: XCTestCase {
         XCTAssertTrue(ours.waitForExistence(timeout: 5), "our keyboard didn't come up\n\(host.debugDescription)")
     }
 
-    /// The system keyboard's one-time "slide to type" card, and Safari's first-run search card, cover the keys.
+    /// The system keyboard's one-time cards ("slide to type"; on iOS 26 with an Indian region, "Type English and
+    /// Hindi"), and Safari's first-run search card, cover the keys.
     private func dismissFirstRunTips(in host: XCUIApplication) {
         for container in ["UIContinuousPathIntroductionView", "UniversalSearchFirstTimeExperienceView"] {
             let tip = host.descendants(matching: .any)[container]
@@ -843,6 +981,12 @@ final class FlowE2ETests: XCTestCase {
                     proceed.tap()
                 }
             }
+        }
+
+        // The bilingual card has no identifier of its own.
+        let bilingual = host.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Type English and '")).firstMatch
+        if bilingual.exists, host.buttons["Continue"].firstMatch.exists {
+            host.buttons["Continue"].firstMatch.tap()
         }
     }
 
@@ -947,7 +1091,7 @@ final class FlowE2ETests: XCTestCase {
         let search = springboard.searchFields["Search Controls"].firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5), "the controls gallery didn't open")
         search.tap()
-        search.typeText("Speech To Text Local")
+        search.typeText("ThumbFree")
         sleep(2)
         let control = springboard.buttons[Self.sessionControlKind].firstMatch
         guard control.waitForExistence(timeout: 5) else {

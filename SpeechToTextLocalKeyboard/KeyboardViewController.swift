@@ -45,8 +45,11 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         height.isActive = true
     }
 
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
+    /// Nothing of the text box is read before the keyboard is on screen: on iOS 27.2.1, reading `returnKeyType` from
+    /// `viewWillAppear` raised inside UIKit (`-[_UITextDocumentInterface _controllerState]`: unrecognized selector) and
+    /// crashed the keyboard. `viewDidAppear` and `textDidChange(_:)` read it.
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
         model.attach(self)
     }
 
@@ -68,11 +71,45 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
     /// The text box this keyboard types into: a dictation's text is typed only into the box it was started in.
     var hostID: String? {
         // UIKit briefly returns nil while switching fields, despite the nonnull SDK annotation. Read the public
-        // Objective-C getter without forcing that nil through Swift's nonoptional UUID bridge.
-        let value = textDocumentProxy.perform(#selector(getter: UITextDocumentProxy.documentIdentifier))
+        // Objective-C getter without forcing that nil through Swift's nonoptional UUID bridge, and only if the proxy
+        // answers it (`perform` raises for a selector it doesn't).
+        let getter = #selector(getter: UITextDocumentProxy.documentIdentifier)
+        guard textDocumentProxy.responds(to: getter) else { return nil }
+        let value = textDocumentProxy.perform(getter)
         return (value?.takeUnretainedValue() as? NSUUID)?.uuidString
     }
 
+    /// Opens the app (only after the user tapped the mic with no session on), the way voice keyboards do: through the
+    /// `UIApplication` in this extension's responder chain, with `open(_:options:completionHandler:)` (the old
+    /// `openURL:` does nothing since iOS 18). That method is unavailable to extension code at compile time, so it's
+    /// called through the Objective-C runtime. Without that object, `NSExtensionContext.open` is tried.
+    func openContainingApp(_ url: URL, completion: @escaping @MainActor (Bool) -> Void) {
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
+        var responder: UIResponder? = self
+        while let current = responder {
+            if current is UIApplication, current.responds(to: selector) {
+                typealias Open = @convention(c) (
+                    AnyObject, Selector, NSURL, NSDictionary, (@convention(block) (Bool) -> Void)?
+                ) -> Void
+                let open = unsafeBitCast(current.method(for: selector), to: Open.self)
+                open(current, selector, url as NSURL, NSDictionary(), { opened in
+                    DispatchQueue.main.async { completion(opened) }
+                })
+                return
+            }
+
+            responder = current.next
+        }
+
+        guard let context = extensionContext else {
+            completion(false)
+            return
+        }
+
+        context.open(url) { opened in
+            DispatchQueue.main.async { completion(opened) }
+        }
+    }
 }
 
 private final class InputModeButton: UIButton {

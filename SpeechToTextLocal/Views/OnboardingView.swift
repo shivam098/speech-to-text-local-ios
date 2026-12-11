@@ -17,7 +17,7 @@ struct OnboardingView: View {
                     header
                     stepCard(
                         number: 1, title: "Add the keyboard", done: hasConnected,
-                        text: "Settings › General › Keyboard › Keyboards › Add New Keyboard… › Speech To Text Local. (Or Settings › Apps › Speech To Text Local › Keyboards.)",
+                        text: "Settings › General › Keyboard › Keyboards › Add New Keyboard… › ThumbFree. (Or Settings › Apps › ThumbFree › Keyboards.)",
                         id: "onboarding.keyboard"
                     ) {
                         Button("Open Settings", action: KeyboardSetup.openSettings)
@@ -33,7 +33,7 @@ struct OnboardingView: View {
                             Text("The keyboard has connected before. If voice stops working, check Full Access in Settings.")
                                 .font(.footnote)
                         } else {
-                            Text("Turn on Allow Full Access under Speech To Text Local in the same Keyboards screen, then show the keyboard once.")
+                            Text("Turn on Allow Full Access under ThumbFree in the same Keyboards screen, then show the keyboard once.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -41,7 +41,7 @@ struct OnboardingView: View {
 
                     stepCard(
                         number: 3, title: "Allow the microphone", done: micReady,
-                        text: "The app uses the microphone for keyboard sessions and in-app dictation. It turns your words into text on this device.",
+                        text: "The app listens for the keyboard and for dictation in the app. It turns your words into text on this device.",
                         id: "onboarding.mic"
                     ) {
                         if flow.usesTestAudio {
@@ -62,7 +62,7 @@ struct OnboardingView: View {
 
                     stepCard(
                         number: 4, title: "Dictate", done: false,
-                        text: "Start a session, open any app, switch to the keyboard with 🌐 and tap the mic. Tap ✓ to type what you said. The session ends by itself after 15 minutes without dictation (you can change that).",
+                        text: "Open any app, switch to the ThumbFree keyboard with 🌐 and tap the mic. If the microphone is off, ThumbFree opens and starts listening: go back with ◀︎ at the top left and keep talking. Tap ✓ to type what you said. The microphone turns off by itself after 5 minutes without dictation (you can change that).",
                         id: "onboarding.try"
                     ) {
                         EmptyView()
@@ -104,12 +104,10 @@ struct OnboardingView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Image(systemName: "waveform.circle.fill")
-                .font(.system(size: 52))
-                .foregroundStyle(Color.accentColor)
+            AppIconImage(size: 64)
             Text("Dictate in any app")
                 .font(.largeTitle.weight(.bold))
-            Text("Speak and the Speech To Text Local keyboard types it, in English or Hindi + English, with speech models that run on this device.")
+            Text("Speak and the ThumbFree keyboard types it, in English or Hindi + English, with speech models that run on this device.")
                 .font(.body)
                 .foregroundStyle(.secondary)
         }

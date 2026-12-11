@@ -1,7 +1,8 @@
 import DictationKit
 import SwiftUI
 
-/// The letter keys are local to the keyboard. Voice is an additional mode backed by a user-started app session.
+/// The letter keys are local to the keyboard. Voice comes from the app: the mic dictates in place while its session is
+/// on, and with none it opens the app, which turns the microphone on and starts listening.
 struct KeyboardView: View {
     @ObservedObject var model: KeyboardModel
     @State private var prefersTyping = false
@@ -54,7 +55,7 @@ struct KeyboardView: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityIdentifier("kb.status")
 
-            if model.state == .ready {
+            if model.state.acceptsMic {
                 Button(prefersTyping ? "Mic" : "ABC") {
                     if model.showingHistory { model.toggleHistory() }
                     prefersTyping.toggle()
@@ -102,15 +103,14 @@ struct KeyboardView: View {
             return notice
         }
 
-        if let message = model.message, model.state != .noSession {
+        if let message = model.message {
             return message
         }
 
         switch model.state {
         case .needsFullAccess: return "Type here. Full Access is only needed for voice."
-        case .checking: return "Connecting to the app…"
-        case .noSession: return "For voice, start a session in the app or with its control."
-        case .sessionStarting: return model.snapshot?.message ?? "Starting the session…"
+        case .checking, .noSession: return model.modelLabel
+        case .sessionStarting: return model.snapshot?.message ?? "Starting the microphone…"
         case .ready:
             if let message = model.snapshot?.message {
                 return message
@@ -119,6 +119,10 @@ struct KeyboardView: View {
             return model.modelLabel
         case .appDictating: return "Dictating in the app…"
         case .paused: return model.snapshot?.message ?? "Paused"
+        case .launching(let id, _):
+            // The app's receipt: it has the request and is turning the microphone on.
+            return model.snapshot?.receipts.contains(FlowReceipt(.start, id)) == true
+                ? "Starting the microphone…" : "Opening ThumbFree…"
         case .starting: return "Starting…"
         case .listening: return "Listening · \(model.language.title)"
         case .finishing: return "Writing…"
@@ -169,31 +173,13 @@ struct KeyboardView: View {
 
     @ViewBuilder private var stateView: some View {
         switch model.state {
-        case .needsFullAccess, .noSession:
+        case .needsFullAccess:
             typingPanel
-        case .ready where prefersTyping:
-            typingPanel
-
-        case .checking, .sessionStarting:
-            VStack(spacing: 8) {
-                pendingChip
-                ProgressView()
-            }
-
-        case .ready:
-            VStack(spacing: 6) {
-                pendingChip
-                Button(action: model.micTapped) {
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 30, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 76, height: 76)
-                        .background(Circle().fill(Color.accentColor))
-                        .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dictate")
-                .accessibilityIdentifier("kb.mic")
+        case .ready, .noSession, .checking, .sessionStarting:
+            if prefersTyping {
+                typingPanel
+            } else {
+                micPanel
             }
 
         case .paused:
@@ -226,8 +212,33 @@ struct KeyboardView: View {
                     .foregroundStyle(.secondary)
             }
 
-        case .starting, .listening, .finishing:
+        case .launching, .starting, .listening, .finishing:
             dictating
+        }
+    }
+
+    /// The mic, always there for voice: in place with the session on, otherwise it opens the app to turn the
+    /// microphone on (said under it, so opening the app is never a surprise).
+    private var micPanel: some View {
+        VStack(spacing: 6) {
+            pendingChip
+            Button(action: model.micTapped) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 76, height: 76)
+                    .background(Circle().fill(Color.accentColor))
+                    .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dictate")
+            .accessibilityIdentifier("kb.mic")
+            if model.state != .ready {
+                Text("ThumbFree opens to turn the mic on.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("kb.micHint")
+            }
         }
     }
 
@@ -276,7 +287,7 @@ struct KeyboardView: View {
 
                 Spacer()
                 VStack(spacing: 6) {
-                    if case .finishing = model.state {
+                    if isWaiting {
                         ProgressView()
                             .frame(height: 28)
                     } else {
@@ -298,7 +309,7 @@ struct KeyboardView: View {
                         .background(Circle().fill(Color.accentColor))
                 }
                 .buttonStyle(.plain)
-                .disabled({ if case .finishing = model.state { return true } else { return false } }())
+                .disabled(isWaiting)
                 .accessibilityLabel("Insert the text")
                 .accessibilityIdentifier("kb.done")
             }
@@ -311,6 +322,14 @@ struct KeyboardView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 12)
                 .accessibilityIdentifier("kb.preview")
+        }
+    }
+
+    /// Writing the text, or waiting for the app to start listening: nothing to insert yet.
+    private var isWaiting: Bool {
+        switch model.state {
+        case .finishing, .launching: return true
+        default: return false
         }
     }
 

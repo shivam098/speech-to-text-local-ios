@@ -59,16 +59,163 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(k.state, .ready)
     }
 
-    func testNoSessionCannotStartVoiceUntilUserStartsAppSession() {
+    /// The launch a mic tap asked for (`openApp`), and nothing else.
+    private func launch(_ effects: [KeyboardFlowEffect]) throws -> KeyboardLaunch {
+        XCTAssertEqual(effects.count, 1, "\(effects)")
+        guard case .openApp(let launch) = try XCTUnwrap(effects.first) else {
+            throw XCTSkip("not a launch: \(effects)")
+        }
+
+        return launch
+    }
+
+    /// No session: the mic opens the app for this dictation (the user is never asked to start a session). The app
+    /// turns the microphone on and starts listening; back from the app, the keyboard carries on with it and types it
+    /// at ✓, as a dictation started in place.
+    func testWithNoSessionTheMicOpensTheAppAndCarriesOnWithItsDictation() throws {
         var k = KeyboardFlowMachine(now: t0)
         _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", snapshot: snapshot(.off), now: t0))
         XCTAssertEqual(k.state, .noSession)
-        XCTAssertEqual(k.handle(.micTapped(language: .english, now: t0)), [])
-        XCTAssertEqual(k.handle(.snapshot(snapshot(.ready), now: t0)), [])
-        XCTAssertEqual(sent(k.handle(.micTapped(language: .english, now: t0))).map(\.kind), [.start])
+        XCTAssertTrue(k.state.acceptsMic)
+        let request = try launch(k.handle(.micTapped(language: .hindiEnglish, now: at(1))))
+        XCTAssertEqual(request.hostID, "doc")
+        XCTAssertEqual(request.language, .hindiEnglish)
+        XCTAssertEqual(request.createdAt, at(1))
+        let id = request.requestID
+        XCTAssertEqual(k.state, .launching(requestID: id, since: at(1)))
+        XCTAssertTrue(k.state.isDictating)
+        XCTAssertEqual(k.handle(.micTapped(language: .english, now: at(1.1))), [], "extra taps are ignored")
+        XCTAssertEqual(k.handle(.doneTapped(now: at(1.2))), [], "nothing to insert before it listens")
+
+        // The app has it and is turning the microphone on (its receipt), then listens.
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.starting, heartbeat: 2, receipts: [FlowReceipt(.start, id)]), now: at(2))), [])
+        XCTAssertEqual(k.state, .launching(requestID: id, since: at(1)))
+        // The keyboard was away meanwhile; shown again in the same text box, it takes the dictation up as its own.
+        var progress = DictationProgress(requestID: id, hostID: "doc", language: .hindiEnglish, startedAt: at(3))
+        progress.phrases = ["namaste"]
+        XCTAssertEqual(
+            k.handle(.appeared(
+                hasFullAccess: true, hostID: "doc", snapshot: snapshot(.listening, heartbeat: 8, dictation: progress),
+                now: at(8))),
+            [.progress(progress, own: true)])
+        XCTAssertEqual(k.state, .listening(requestID: id))
+
+        XCTAssertEqual(sent(k.handle(.doneTapped(now: at(9)))).map(\.kind), [.stop])
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["Namaste."], text: "Namaste.", hostID: "doc", finishedAt: at(10))
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.ready, heartbeat: 10, result: result), now: at(10))),
+            [.deliver(result, insert: true)])
+        // The session stays on: the next tap dictates in place.
+        XCTAssertEqual(k.state, .ready)
+        XCTAssertEqual(sent(k.handle(.micTapped(language: .english, now: at(11)))).map(\.kind), [.start])
     }
 
-    func testAKilledAppIsFoundByItsOldHeartbeat() {
+    /// iOS didn't open the app (or nothing came from it): one line says so, and the mic works again. The launch is
+    /// cancelled for when the app does see it, so it can't listen with nobody waiting.
+    func testIfTheAppDoesntOpenTheKeyboardSaysSoInOneLine() throws {
+        var k = KeyboardFlowMachine(now: t0)
+        _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", snapshot: snapshot(.off), now: t0))
+        let first = try launch(k.handle(.micTapped(language: .english, now: at(1)))).requestID
+        let cancel = sent(k.handle(.launchFailed(now: at(1.2))))
+        XCTAssertEqual(cancel.map(\.kind), [.cancel])
+        XCTAssertEqual(cancel.first?.requestID, first)
+        XCTAssertEqual(k.state, .noSession)
+        XCTAssertEqual(k.message, KeyboardFlowMachine.openFailedMessage)
+        XCTAssertFalse(k.message?.contains("\n") ?? true)
+
+        // Opened without a word from the app while the keyboard stays on screen: the same.
+        let second = try launch(k.handle(.micTapped(language: .english, now: at(2)))).requestID
+        XCTAssertNil(k.message)
+        XCTAssertEqual(k.handle(.tick(now: at(2 + FlowTiming.launchOpenTimeout - 0.5))), [])
+        XCTAssertEqual(k.state, .launching(requestID: second, since: at(2)))
+        XCTAssertEqual(
+            sent(k.handle(.tick(now: at(2 + FlowTiming.launchOpenTimeout)))).map(\.kind), [.cancel])
+        XCTAssertEqual(k.message, KeyboardFlowMachine.openFailedMessage)
+        XCTAssertTrue(k.state.acceptsMic)
+
+        // The app read it but couldn't turn the microphone on, then left the screen: its reason is shown.
+        let third = try launch(k.handle(.micTapped(language: .english, now: at(20)))).requestID
+        let failed = DictationResult(
+            requestID: third, outcome: .failed, error: "Microphone access is off.", finishedAt: at(21))
+        XCTAssertEqual(
+            k.handle(.appeared(
+                hasFullAccess: true, hostID: "doc", snapshot: snapshot(.off, heartbeat: 21, result: failed),
+                now: at(60))),
+            [])
+        XCTAssertEqual(k.message, "Microphone access is off.")
+        XCTAssertEqual(k.state, .noSession)
+    }
+
+    /// A keyboard process started while the app was in front (iOS replaced the old one) finds the launch in the App
+    /// Group and takes the dictation as its own: typed at ✓ into the text box the mic was tapped in, not elsewhere.
+    func testANewKeyboardProcessTakesTheLaunchedDictationAsItsOwn() throws {
+        let id = UUID()
+        let request = KeyboardLaunch(requestID: id, language: .english, hostID: "doc", createdAt: at(1))
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(2))
+        var k = KeyboardFlowMachine(now: at(5))
+        XCTAssertEqual(k.handle(.restore(request, now: at(5))), [])
+        XCTAssertEqual(
+            k.handle(.appeared(
+                hasFullAccess: true, hostID: "doc", snapshot: snapshot(.listening, heartbeat: 5, dictation: progress),
+                now: at(5))),
+            [.progress(progress, own: true)])
+        XCTAssertEqual(k.ownRequestID, id)
+        XCTAssertEqual(k.handle(.restore(request, now: at(5.5))), [], "taken up once")
+        _ = k.handle(.doneTapped(now: at(6)))
+        let result = DictationResult(
+            requestID: id, outcome: .text, phrases: ["Hi."], text: "Hi.", hostID: "doc", finishedAt: at(7))
+        XCTAssertEqual(
+            k.handle(.snapshot(snapshot(.ready, heartbeat: 7, result: result), now: at(7))),
+            [.deliver(result, insert: true)])
+
+        // Elsewhere (another text box), the same launch is only offered, never typed.
+        var other = KeyboardFlowMachine(now: at(5))
+        _ = other.handle(.restore(request, now: at(5)))
+        XCTAssertEqual(
+            other.handle(.appeared(
+                hasFullAccess: true, hostID: "other", snapshot: snapshot(.listening, heartbeat: 5, dictation: progress),
+                now: at(5))),
+            [.progress(progress, own: false)])
+        _ = other.handle(.doneTapped(now: at(6)))
+        XCTAssertEqual(
+            other.handle(.snapshot(snapshot(.ready, heartbeat: 7, result: result), now: at(7))),
+            [.deliver(result, insert: false)])
+    }
+
+    /// iOS may give the text box a new identifier while the app is in front: the model (seeing the same text around
+    /// the cursor) moves the launched dictation to it, once.
+    func testALaunchedDictationMovesToItsTextBoxsNewIdentifierOnce() throws {
+        var k = KeyboardFlowMachine(now: t0)
+        _ = k.handle(.appeared(hasFullAccess: true, hostID: "doc", snapshot: snapshot(.off), now: t0))
+        let id = try launch(k.handle(.micTapped(language: .english, now: at(1)))).requestID
+        let progress = DictationProgress(requestID: id, hostID: "doc", language: .english, startedAt: at(2))
+        XCTAssertEqual(
+            k.handle(.appeared(
+                hasFullAccess: true, hostID: "doc-again", snapshot: snapshot(.listening, heartbeat: 4, dictation: progress),
+                now: at(4))),
+            [.progress(progress, own: false)])
+        XCTAssertEqual(k.handle(.rebind(requestID: UUID(), hostID: "doc-again", now: at(4))), [], "not this dictation")
+        XCTAssertEqual(
+            k.handle(.rebind(requestID: id, hostID: "doc-again", now: at(4.1))), [.progress(progress, own: true)])
+        XCTAssertEqual(k.ownHostID, "doc-again")
+
+        // Not again: another text box doesn't get it.
+        _ = k.handle(.appeared(
+            hasFullAccess: true, hostID: "elsewhere", snapshot: snapshot(.listening, heartbeat: 5, dictation: progress),
+            now: at(5)))
+        XCTAssertEqual(k.handle(.rebind(requestID: id, hostID: "elsewhere", now: at(5))), [])
+        XCTAssertEqual(k.ownHostID, "doc-again")
+
+        // A dictation started in place is never moved.
+        var inPlace = readyKeyboard()
+        let own = try startDictation(&inPlace, at: 1)
+        XCTAssertEqual(inPlace.handle(.rebind(requestID: own, hostID: "elsewhere", now: at(2))), [])
+        XCTAssertEqual(inPlace.ownHostID, "doc")
+    }
+
+    func testAKilledAppIsFoundByItsOldHeartbeat() throws {
         var k = KeyboardFlowMachine(now: t0)
         // Shown long after the app's last heartbeat: it asks the app, and the app doesn't answer.
         let effects = k.handle(.appeared(
@@ -80,7 +227,9 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(k.state, .checking(since: at(30)))
         XCTAssertEqual(k.handle(.tick(now: at(31.6))), [])
         XCTAssertEqual(k.state, .noSession)
-        XCTAssertEqual(k.handle(.micTapped(language: .english, now: at(32))), [])
+        // The mic opens the app instead.
+        let id = try XCTUnwrap(launch(k.handle(.micTapped(language: .english, now: at(32)))).requestID)
+        XCTAssertEqual(k.state, .launching(requestID: id, since: at(32)))
     }
 
     func testAQuietHeartbeatIsCheckedWithAPing() {
@@ -303,6 +452,7 @@ final class KeyboardFlowMachineTests: XCTestCase {
         let noSession = DictationResult(requestID: id, outcome: .noSession, finishedAt: at(4.2))
         XCTAssertEqual(k.handle(.snapshot(snapshot(.off, heartbeat: 4.2, result: noSession), now: at(4.2))), [])
         XCTAssertEqual(k.state, .noSession)
+        XCTAssertEqual(k.message, "The microphone had turned off. Tap the mic again.")
     }
 
     func testTheAppStoppingMidDictationIsReported() throws {
@@ -323,7 +473,7 @@ final class KeyboardFlowMachineTests: XCTestCase {
         XCTAssertEqual(gaveUp.map(\.kind), [.stop], "stopped for when the app is back, so it doesn't record on")
         XCTAssertEqual(gaveUp.first?.requestID, id)
         XCTAssertEqual(k.state, .noSession)
-        XCTAssertEqual(k.message, "The app stopped. Start a session again.")
+        XCTAssertEqual(k.message, "ThumbFree stopped. Tap the mic to start it again.")
 
         // Not sent again while the app is gone; sent again once it's back, until it shows it read it.
         XCTAssertEqual(k.handle(.tick(now: at(30))), [])

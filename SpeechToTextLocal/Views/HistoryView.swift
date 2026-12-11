@@ -72,7 +72,7 @@ struct HistoryView: View {
                     Section {
                         EmptyView()
                     } footer: {
-                        Text("Kept on this device for 30 days. To type one again in another app, tap the clock key on the Speech To Text Local keyboard.")
+                        Text("Kept on this device for 30 days. To type one again in another app, tap the clock key on the ThumbFree keyboard.")
                     }
                 }
             }

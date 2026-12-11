@@ -21,7 +21,7 @@ final class FlowSessionMachineTests: XCTestCase {
         XCTAssertNotNil(m.snapshot.sessionID)
         XCTAssertEqual(m.handle(.sessionReady(attempt: 1, now: at(1))), [.publish(.state)])
         XCTAssertEqual(m.phase, .ready)
-        XCTAssertEqual(m.snapshot.expiresAt, at(1 + 15 * 60))
+        XCTAssertEqual(m.snapshot.expiresAt, at(1 + 5 * 60), "it ends by itself after 5 minutes without dictation")
 
         // Starting again only renews it.
         XCTAssertEqual(m.handle(.startSession(now: at(2))), [.publish(.state)])
@@ -78,6 +78,104 @@ final class FlowSessionMachineTests: XCTestCase {
             [.publish(.result)])
         XCTAssertEqual(m.snapshot.result(for: id)?.outcome, .noSession)
         XCTAssertEqual(m.phase, .off)
+    }
+
+    /// The keyboard's mic opened the app with no session on: the session turns on and, once the microphone is, the
+    /// keyboard's dictation listens with no button pressed, in the keyboard's language, for its text box.
+    func testAKeyboardLaunchTurnsTheSessionOnAndListensOnceReady() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        let id = UUID()
+        let launch = FlowCommand.start(id, language: .hindiEnglish, hostID: "doc", at: t0)
+        XCTAssertEqual(m.handle(.keyboardLaunch(launch, now: at(1))), [.prepareSession(attempt: 1), .publish(.state)])
+        XCTAssertEqual(m.phase, .starting)
+        XCTAssertEqual(m.pendingLaunch?.requestID, id)
+        XCTAssertTrue(m.snapshot.receipts.contains(FlowReceipt(.start, id)), "its keyboard knows the app has it")
+        XCTAssertEqual(m.handle(.keyboardLaunch(launch, now: at(1.5))), [.publish(.state)], "the same link again")
+
+        XCTAssertEqual(
+            m.handle(.sessionReady(attempt: 1, now: at(3))),
+            [.switchLanguage(.hindiEnglish), .beginRecording(requestID: id, language: .hindiEnglish), .publish(.state)])
+        XCTAssertNil(m.pendingLaunch)
+        XCTAssertEqual(m.phase, .listening)
+        XCTAssertEqual(m.snapshot.dictation?.requestID, id)
+        XCTAssertEqual(m.snapshot.dictation?.hostID, "doc")
+        XCTAssertEqual(m.snapshot.dictation?.owner, .keyboard)
+        XCTAssertEqual(m.snapshot.receipts.filter { $0 == FlowReceipt(.start, id) }.count, 1)
+
+        // Its keyboard stops it as one it started in place.
+        XCTAssertEqual(
+            m.handle(.command(.stop(id, at: at(9)), from: .keyboard, now: at(9))),
+            [.finishRecording(requestID: id), .publish(.state)])
+    }
+
+    func testAKeyboardLaunchWithTheSessionOnListensAtOnce() {
+        var m = readyMachine()
+        let id = UUID()
+        XCTAssertEqual(
+            m.handle(.keyboardLaunch(.start(id, language: .english, hostID: "doc", at: at(1)), now: at(1))),
+            [.beginRecording(requestID: id, language: .english), .publish(.state)])
+        XCTAssertEqual(m.phase, .listening)
+
+        // A paused session tries its microphone again, then listens.
+        var paused = readyMachine()
+        _ = paused.handle(.paused(reason: "Paused: a call.", now: at(1)))
+        let other = UUID()
+        XCTAssertEqual(
+            paused.handle(.keyboardLaunch(.start(other, language: .english, hostID: "doc", at: at(2)), now: at(2))),
+            [.prepareSession(attempt: 2), .publish(.state)])
+        XCTAssertEqual(paused.handle(.sessionReady(attempt: 2, now: at(3))).last, .publish(.state))
+        XCTAssertEqual(paused.snapshot.dictation?.requestID, other)
+    }
+
+    /// Without the microphone (permission refused, say), the keyboard is told why; and a launch that never starts in
+    /// `launchStartTimeout`, or that the user cancelled or stopped meanwhile, never listens.
+    func testAKeyboardLaunchThatCantListenSaysWhyAndNeverListensLater() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        let id = UUID()
+        _ = m.handle(.keyboardLaunch(.start(id, language: .english, hostID: "doc", at: t0), now: t0))
+        XCTAssertEqual(
+            m.handle(.sessionFailed(attempt: 1, message: "Microphone access is off.", now: at(4))),
+            [.publish(.result), .tearDownSession(.failed), .publish(.state)])
+        XCTAssertEqual(m.snapshot.result(for: id)?.outcome, .failed)
+        XCTAssertEqual(m.snapshot.result(for: id)?.error, "Microphone access is off.")
+        XCTAssertEqual(m.phase, .off)
+
+        var slow = FlowSessionMachine(language: .english, now: t0)
+        let late = UUID()
+        _ = slow.handle(.keyboardLaunch(.start(late, language: .english, hostID: "doc", at: t0), now: t0))
+        _ = slow.handle(.tick(now: at(FlowTiming.launchStartTimeout - 1)))
+        XCTAssertNotNil(slow.pendingLaunch)
+        _ = slow.handle(.tick(now: at(FlowTiming.launchStartTimeout)))
+        XCTAssertEqual(slow.snapshot.result(for: late)?.error, "The microphone didn't start in time.")
+        XCTAssertEqual(slow.handle(.sessionReady(attempt: 1, now: at(70))), [.publish(.state)], "nothing listens")
+        XCTAssertEqual(slow.phase, .ready)
+
+        for (command, outcome) in [(FlowCommand.Kind.cancel, DictationResult.Outcome.cancelled), (.stop, .empty)] {
+            var m = FlowSessionMachine(language: .english, now: t0)
+            let id = UUID()
+            _ = m.handle(.keyboardLaunch(.start(id, language: .english, hostID: "doc", at: t0), now: t0))
+            XCTAssertEqual(
+                m.handle(.command(FlowCommand(kind: command, requestID: id), from: .keyboard, now: at(1))),
+                [.publish(.result)])
+            XCTAssertEqual(m.snapshot.result(for: id)?.outcome, outcome)
+            XCTAssertEqual(m.handle(.sessionReady(attempt: 1, now: at(2))), [.publish(.state)])
+            XCTAssertNil(m.snapshot.dictation)
+        }
+    }
+
+    /// The dictation pad's audio is never lost to a keyboard launch: the launch is refused, the pad goes on.
+    func testAKeyboardLaunchNeverCostsTheDictationInTheApp() {
+        var m = FlowSessionMachine(language: .english, now: t0)
+        let pad = UUID()
+        _ = m.handle(.command(.start(pad, language: .english, hostID: nil, at: t0), from: .app, now: t0))
+        let id = UUID()
+        XCTAssertEqual(
+            m.handle(.keyboardLaunch(.start(id, language: .english, hostID: "doc", at: at(1)), now: at(1))),
+            [.publish(.result)])
+        XCTAssertEqual(m.snapshot.result(for: id)?.error, "Already dictating in the app.")
+        XCTAssertEqual(m.active?.progress.requestID, pad)
+        XCTAssertNil(m.session, "no session was started for it")
+        XCTAssertNil(m.pendingLaunch)
     }
 
     func testTheAppCanDictateWithoutASessionButTheKeyboardDoesNotSeeIt() {

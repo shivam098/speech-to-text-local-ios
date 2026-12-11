@@ -17,6 +17,19 @@ struct AppDictation: Equatable {
     let source: String
 }
 
+/// The keyboard's dictation the app was opened for, as its listening screen shows it.
+enum KeyboardLaunchState: Equatable {
+    /// The microphone is turning on (its permission may be being asked).
+    case starting
+    case listening(DictationProgress)
+    /// Stopped with ✓: the text is being written.
+    case writing
+    /// Over, with its result not yet typed or dismissed by the keyboard (or why it couldn't start).
+    case finished(DictationResult)
+    /// Over, and the keyboard is done with it.
+    case done
+}
+
 /// How "Start dictation session" (the intent) went.
 enum SessionStartOutcome: Equatable {
     case ready
@@ -69,8 +82,11 @@ final class FlowController: ObservableObject {
     @Published private(set) var lastDelivery: DeliveryNote?
     @Published private(set) var loadedModelID: String?
     @Published private(set) var modelError: String?
-    /// A link the app was opened with, for the screens to show (setup, History, Dictate to clipboard).
+    /// A link the app was opened with, for the screens to show (setup, History, Dictate to clipboard, the keyboard's
+    /// dictation).
     @Published var pendingRoute: FlowURL.Route?
+    /// The keyboard's dictation the app was opened for (its mic with no session on): the listening screen follows it.
+    @Published private(set) var keyboardLaunch: KeyboardLaunch?
     /// The app's own dictation in progress (the pad, the clipboard), so its screen can follow its words.
     @Published private(set) var appDictation: AppDictation?
     /// The last "Dictate to clipboard" result, for its screen.
@@ -120,7 +136,7 @@ final class FlowController: ObservableObject {
     /// intent. Started again by the app, it's an ordinary session.
     private var controlSession: UUID?
 
-    static let micOffMessage = "Microphone access is off. Turn it on in Settings › Speech To Text Local."
+    static let micOffMessage = "Microphone access is off. Turn it on in Settings › ThumbFree."
     static let noLiveActivity = "The session's Live Activity isn't on screen."
     static let noLiveActivityMessage = "The session's Live Activity isn't on screen, so the session didn't start."
     static let noLiveActivityToResumeMessage =
@@ -189,6 +205,8 @@ final class FlowController: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: FlowTiming.heartbeatInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        // Its wake-ups may line up with the system's.
+        timer?.tolerance = FlowTiming.heartbeatInterval / 4
 
         // The earliest word that the app is leaving the screen (before SwiftUI's scene phase): GPU work stops now.
         NotificationCenter.default.addObserver(
@@ -415,7 +433,68 @@ final class FlowController: ObservableObject {
             Task { await dictateToClipboard() }
         case .setup, .history:
             pendingRoute = route
+        case .keyboardDictation(let requestID):
+            startKeyboardDictation(requestID)
         }
+    }
+
+    /// The keyboard's mic opened the app (no session was on): the session turns on (the microphone permission is
+    /// asked if it hasn't been) and the keyboard's dictation starts listening at once, for the keyboard to carry on
+    /// with when the user goes back. Only for the recent `KeyboardLaunch` the keyboard wrote to the App Group under
+    /// this ID: a link alone starts nothing.
+    func startKeyboardDictation(_ requestID: UUID, now: Date = Date()) {
+        guard let launch = settingsStore.keyboardLaunch, launch.requestID == requestID, launch.isFresh(at: now) else {
+            Log.flow.error("a keyboard dictation link without its request: ignored")
+            return
+        }
+
+        keyboardLaunch = launch
+        pendingRoute = .keyboardDictation(requestID)
+        // Settings changed meanwhile (the keyboard's language, the idle time) count for this session.
+        reloadSettings()
+        lastEnd = nil
+        let attempts = machine.attempts
+        send(.keyboardLaunch(launch.command, now: now))
+        if machine.attempts != attempts {
+            // Turned on with the app on screen, as its Start button does: not the control's session.
+            controlSession = nil
+        }
+    }
+
+    /// The listening screen's Cancel: the keyboard's dictation is thrown away (the session stays on, for the next one).
+    func cancelKeyboardLaunch() {
+        if let id = keyboardLaunch?.requestID {
+            send(.command(.cancel(id), from: .app, now: Date()))
+        }
+
+        closeKeyboardLaunch()
+    }
+
+    /// The listening screen goes (the dictation goes on, for the keyboard).
+    func closeKeyboardLaunch() {
+        keyboardLaunch = nil
+        if case .keyboardDictation = pendingRoute {
+            pendingRoute = nil
+        }
+    }
+
+    /// How the keyboard's dictation the app was opened for is going, for the listening screen.
+    var keyboardLaunchState: KeyboardLaunchState? {
+        guard let id = keyboardLaunch?.requestID else { return nil }
+        if let result = machine.keyboardResults.last(where: { $0.requestID == id }) {
+            return .finished(result)
+        }
+
+        if let active = machine.active, active.progress.requestID == id {
+            return active.stopping ? .writing : .listening(active.progress)
+        }
+
+        if machine.pendingLaunch?.requestID == id {
+            return .starting
+        }
+
+        // Typed by the keyboard (its result is no longer kept) or ended otherwise.
+        return .done
     }
 
     /// Changes settings: saved at once (only what changed, so the keyboard's language key is never overwritten), and
@@ -455,16 +534,25 @@ final class FlowController: ObservableObject {
 
     func sceneBecameActive() {
         isAppActive = true
-        // The GPU is allowed while the app is active. The engine's one-time setup is done now, with the GPU, if it
-        // hasn't been (by a load while the app was in the background, which sets it up for the CPU only).
+        // The GPU is allowed while the app is active (a Hindi + English dictation in the app sets the engine up for it
+        // then: `EngineHost.warmUp(allowGPU:)`; coming on screen alone, to start a session, doesn't).
         host.gpu.grant()
-        let host = self.host
-        Task { await host.warmUp() }
+        publishState(force: true)
         reloadSettings()
         micPermission = AVAudioApplication.shared.recordPermission
         historyRevision += 1
         drainInbox()
         send(.tick(now: Date()))
+        // Back in the app after the keyboard's dictation: its listening screen has done its job.
+        switch keyboardLaunchState {
+        case .finished(let result) where result.outcome != .failed:
+            closeKeyboardLaunch()
+        case .done:
+            closeKeyboardLaunch()
+        default:
+            break
+        }
+
         // A session started with the app in the background, whose Live Activity iOS refused or the user dismissed.
         if let status = lastStatus, status.sessionID != nil, !liveActivity.isShowing {
             startLiveActivity(status)
@@ -594,6 +682,31 @@ final class FlowController: ObservableObject {
         }
     }
 
+    // MARK: My words (the Flow tab's and Settings' lists are the same setting)
+
+    /// Adds words or phrases (a comma between them) at the end: written as listed, without repeats (any case), at
+    /// most `Vocabulary.maxEntries`. Says whether the list changed.
+    @discardableResult
+    func addWords(_ text: String) -> Bool {
+        let before = settings.vocabulary
+        updateSettings { $0.vocabulary = Vocabulary.parse(($0.vocabulary + [text]).joined(separator: "\n")) }
+        return settings.vocabulary != before
+    }
+
+    func removeWord(_ word: String) {
+        updateSettings { $0.vocabulary.removeAll { $0 == word } }
+    }
+
+    /// Changes one entry where it is in the list; an empty one removes it.
+    func replaceWord(_ word: String, with replacement: String) {
+        updateSettings { settings in
+            guard let index = settings.vocabulary.firstIndex(of: word) else { return }
+            var words = settings.vocabulary
+            words[index] = replacement
+            settings.vocabulary = Vocabulary.parse(words.joined(separator: "\n"))
+        }
+    }
+
     // MARK: History
 
     func deleteHistory(_ item: HistoryItem) {
@@ -611,10 +724,7 @@ final class FlowController: ObservableObject {
     @discardableResult
     private func send(_ event: FlowEvent) -> [FlowEffect] {
         let effects = machine.handle(event)
-        let snapshot = machine.snapshot
-        if snapshot != state {
-            state = snapshot
-        }
+        publishState()
 
         if activeOwner != machine.active?.owner {
             activeOwner = machine.active?.owner
@@ -627,6 +737,29 @@ final class FlowController: ObservableObject {
         followPreferredLanguage()
         syncAudioState()
         return effects
+    }
+
+    /// The screens follow the session. With the app in the background (nothing on screen) only what they'd show
+    /// counts, not the heartbeat or a dictation's level and words: republishing those would redraw the app every 2 s
+    /// (10 times a second while dictating) for a session left on. Brought up to date when the app is back.
+    private func publishState(force: Bool = false) {
+        let snapshot = machine.snapshot
+        guard snapshot != state else { return }
+        if !force, !isAppActive, Self.shown(snapshot) == Self.shown(state) {
+            return
+        }
+
+        state = snapshot
+    }
+
+    /// A snapshot as the screens show it in the background: no heartbeat, no level, no live words.
+    private static func shown(_ snapshot: FlowSnapshot) -> FlowSnapshot {
+        var shown = snapshot
+        shown.heartbeat = .distantPast
+        shown.dictation?.level = 0
+        shown.dictation?.phrases = []
+        shown.dictation?.partial = ""
+        return shown
     }
 
     private func syncAudioState() {
@@ -648,14 +781,18 @@ final class FlowController: ObservableObject {
     }
 
     /// The Live Activity, the control and `status.json` follow the session and the microphone as they are: changed
-    /// when what they show does, and `status.json` renewed by the heartbeat while a session (or the microphone) is on.
+    /// only when what they show does (never on a clock: the Live Activity's times are the system's own timers), and
+    /// `status.json` renewed by the heartbeat while a session (or the microphone) is on, often enough that the control
+    /// never takes it for stale (`DictationStatus.renewAfter`).
     private func syncStatus(heartbeat: Bool = false) {
         let now = Date()
         let status = currentStatus(now)
         let previous = lastStatus
         let changed = !status.showsSame(as: previous)
         let wasStale = previous?.isStale(at: now) ?? false
-        guard changed || (heartbeat && (status.sessionID != nil || status.micOn)) else { return }
+        let renew = heartbeat && (status.sessionID != nil || status.micOn)
+            && now.timeIntervalSince(previous?.updatedAt ?? .distantPast) >= DictationStatus.renewAfter
+        guard changed || renew else { return }
         do {
             try status.write(to: paths)
         } catch {
@@ -752,9 +889,11 @@ final class FlowController: ObservableObject {
         DarwinNotifier.shared.post(signal)
     }
 
-    private func tick() {
+    /// Every `FlowTiming.heartbeatInterval`: the heartbeat, the idle timeout (the session ends by itself after the
+    /// chosen time without a dictation) and the longest dictation.
+    func tick(now: Date = Date()) {
         drainInbox()
-        send(.tick(now: Date()))
+        send(.tick(now: now))
         syncStatus(heartbeat: true)
     }
 

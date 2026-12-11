@@ -1,5 +1,20 @@
 # Public iOS distribution audit — updated 2026-12-11
 
+**Build 2 (1.0.0 (2)): renamed ThumbFree, and the keyboard opens the app.** The app, keyboard and widget display names
+are ThumbFree (bundle IDs, App Group, targets and modules unchanged), `CFBundleVersion` is 2 in all three bundles, and
+App Intent titles and descriptions still never say "iPhone" (ITMS-90626). With no session on, the keyboard's mic now
+opens the containing app, which listens at once; this **reverses the earlier keyboard review mitigation** below
+(see [Keyboard review behavior](#keyboard-review-behavior)). It also fixes the keyboard crash TestFlight 1.0.0 (1)
+logged on an iPhone 17 Pro with iOS 27.2.1 (SIGABRT, unrecognized selector `-[_UITextDocumentInterface
+_controllerState]` under `returnKeyType`, read from `viewWillAppear`): the keyboard now reads nothing of the text box
+until `viewDidAppear` / `textDidChange(_:)`, and each trait and `documentIdentifier` only after a `responds(to:)`
+check. Not yet confirmed on that iPhone. Idle sessions now cost only the running microphone (no audio conversion,
+metering or recognition while waiting, no ggml-metal residency thread, no running clock in the Live Activity while
+waiting; see the README). The app icon is the owner's new ThumbFree icon with Dark and Tinted variants (below). The
+packaging, notice and model evidence below is for
+build 1; build 2 changes no bundled model, engine or notice. A build 2 archive, signed IPA and audit are still to be
+made; nothing was uploaded.
+
 **English, live no longer bundles Banafo's Kroko model.** It now runs Apple's on-device dictation model
 (`DictationTranscriber` with `SpeechAnalyzer`, iOS 26+), which is part of iOS, so the app distributes no
 non-commercial model weights. The signed Release IPA keeps iPhone, iPad, all five profiles and Silero VAD; see
@@ -80,9 +95,18 @@ It also says keyboards must not “Launch other apps besides Settings.”
 
 - Full Access **off**: type letters, shift, numbers, punctuation, space, delete and return. Keystrokes go directly
   into the host via `textDocumentProxy`; shared settings, mailbox and History are not opened for ordinary typing.
-- Full Access **on**, no session: the same keys work. For offline voice open the app yourself, tap **Start session**
-  (or use the **Dictation session** control), return to the field and tap the mic. The extension cannot open the app
-  from either the view or its state machine. App Shortcuts and the control retain their own user-initiated paths.
+- Full Access **on**, no session (build 2): the same keys work (ABC), and the mic is always shown, with "ThumbFree
+  opens to turn the mic on." under it. Tapping it writes the request to the App Group and opens **only the containing
+  app**, at `speechtotextlocal://dictate/keyboard?id=…`, through the `UIApplication` in the extension's responder chain
+  (`openURL:options:completionHandler:` called through the Objective-C runtime, since that API is unavailable to
+  extension code; `NSExtensionContext.open` as a fallback). The app turns the microphone on and listens; the user goes
+  back with ◀︎ and the keyboard types the text at ✓. Nothing opens without that tap, and never without Full Access.
+  **Review risk:** this is the pattern voice keyboards use (Wispr Flow's keyboard opens its app the same way), but
+  §4.4.1's text forbids keyboards to "Launch other apps besides Settings", and a reviewer may read the containing app
+  as one; the selector string is now in the keyboard binary, so a static scan for app-opening calls finds it. The
+  previous build 1 behavior (open the app yourself and tap **Start session**) is the fallback if review objects; the
+  keyboard's other paths, App Shortcuts and the control are unchanged. In review notes, explain that the keyboard
+  opens only its own app, only on the user's mic tap, because iOS gives keyboards no microphone.
 - A persistent [UIKit globe](../SpeechToTextLocalKeyboard/KeyboardViewController.swift), outside the changing
   voice/typing/History views, handles **all touch events** with `handleInputModeList(from:with:)`: tap to advance,
   hold/swipe for the system picker. VoiceOver activation calls `advanceToNextInputMode()`.
@@ -117,6 +141,12 @@ No disk-space, active-keyboard, tracking, global-defaults or vendor-purpose reas
 
 ## Archive verification
 
+- **Build 2 icon:** `AppIcon.appiconset` is a single 1024×1024 universal iOS icon with appearance variants, the
+  owner's chosen ThumbFree artwork (`by-gemini-carbon`), byte-identical, opaque sRGB: Any `AppIcon-Default.png`
+  (SHA-256 `c9488f7922707fe401bda00c37c7adf47227511c36dac2079b4356bc0068c30c`), Dark `AppIcon-Dark.png`
+  (`8a815f635bf43fb02a623de1601d47252c6352d46c838d0214af468da3f85fec`), Tinted `AppIcon-Tinted.png`
+  (`d8f7780e527238cdebff6d40009f90ff7f41cd365e9c6b5e03981b8e367154b7`). A 240 px copy (`ThumbFreeIcon`, Any and
+  Dark) shows it in onboarding and Settings. The build 1 icon below is replaced.
 - The original iOS `AppIcon.appiconset/Contents.json` had a universal slot with no filename. `AppIcon.png` uses
   the same project's Mac `Design/AppIcon.svg` at commit `02d361a14f3834d1666a1a8a51e6a8a7bf4c0b83`
   (`speech-to-text-local-mac`, blob `b306acb135e11b3cd291af192a668b7f790bb4ff`). Only the tile background was
@@ -129,7 +159,8 @@ No disk-space, active-keyboard, tracking, global-defaults or vendor-purpose reas
   matched the pinned upstream ZIPs. No models or frameworks in either extension.
 - Verified four archive privacy manifests; both primary icon entries; families `[1,2]` on all three products;
   phone portrait and all four iPad orientations; microphone description, background audio, Live Activities,
-  keyboard `RequestsOpenAccess` and absence of the app-opening selector in the archived keyboard.
+  keyboard `RequestsOpenAccess` and absence of the app-opening selector in the archived keyboard (build 1; build 2's
+  keyboard calls `openURL:options:completionHandler:` on purpose, see above).
 - Actual simulator Mach-O entitlement sections matched the three target declarations: the same App Group in all;
   increased memory in the app only. **Not distribution-signing evidence:** the archived app/appexes are unsigned,
   have no embedded profiles, and no matching capability-complete local profiles were found. A signed archive and
@@ -139,6 +170,17 @@ No disk-space, active-keyboard, tracking, global-defaults or vendor-purpose reas
 
 ### Simulator evidence and limitations
 
+- **Build 2** (Xcode 27.2, dedicated iPhone 17 Pro simulators, synthetic WAVs, never the microphone): DictationKit
+  `swift test` 221/221 (DictationKitTests 102, ThumbFreeCoreTests 119); app unit tests 61/61 on iOS 27.2;
+  OfflineSpeech with `OFFLINE_SPEECH_REQUIRE_MODELS=1` 47 run, 0 failed, 3 skipped (English Live:
+  `DictationTranscriber` doesn't run in the Simulator). `scripts/e2e-simulator.sh` on iOS 27.2: 23 tests, 17 passed,
+  3 skipped (English Live, the idle-sampling harness, iPad rotation), 3 failed: `testMyWordsOnTheFlowTab` (test
+  fixes; then passed on iOS 27.2 and 26.5), `testAcknowledgements` (iOS 27.2's accessibility snapshot of the long
+  notices text times out; passed on iOS 26.5) and `test9AppShortcuts` (iOS 27.2's redesigned Shortcuts has no Library
+  tab and its All Shortcuts shows none of the apps' shortcuts; on iOS 26.5 it listed ThumbFree's three and reached the
+  known "Unable to run App Shortcut" skip). On iOS 26.5, setup and `test5TheMicOpensTheAppWhenNoSessionIsOn` passed
+  too: the keyboard's mic opened ThumbFree, which listened at once; back in Contacts the keyboard typed "a Testing the
+  flow keyboard on the iPhone simulator, send the pull request and commit." at ✓. Not device evidence.
 - On a fresh iPhone 17 Pro simulator (iOS 26.5), keyboard setup and all five model cases passed with the real
   offline decoders in the pad and the keyboard inside Contacts. The tests read the fields **after** dictation
   finished. English Live retained both pause-separated sentences exactly on both surfaces:

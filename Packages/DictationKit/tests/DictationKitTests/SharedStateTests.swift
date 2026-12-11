@@ -277,7 +277,7 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(s.vocabulary, ["GitHub Copilot", "vibe coding", "iterate", "pull request", "commit"])
         XCTAssertTrue(s.typeAsISpeak && s.smartFormatting && s.keepHistory)
         XCTAssertEqual(s.maxDictation, 600)
-        XCTAssertEqual(s.sessionIdleSeconds, 15 * 60)
+        XCTAssertEqual(s.sessionIdleSeconds, 5 * 60, "the microphone turns off by itself after 5 minutes")
         XCTAssertFalse(s.onboardingDone)
     }
 
@@ -320,12 +320,45 @@ final class SettingsStoreTests: XCTestCase {
         s.hindiEnglishTier = .live
         XCTAssertEqual(s.tier(for: .hindiEnglish), .fast)
         s.sessionIdleMinutes = 7
-        XCTAssertEqual(s.sessionIdleSeconds, 15 * 60)
+        XCTAssertEqual(s.sessionIdleSeconds, 5 * 60)
         s.maxDictationSeconds = 5000
         XCTAssertEqual(s.maxDictation, 600)
 
         defaults.set("live", forKey: "hindiEnglishTier")
         XCTAssertEqual(SettingsStore(defaults: defaults).load().hindiEnglishTier, .fast)
+    }
+
+    /// The keyboard's launch goes through the App Group: the app reads it, a keyboard done with it clears only it.
+    func testTheKeyboardsLaunchIsSharedAndClearedOnlyByItsOwnDictation() {
+        let keyboard = SettingsStore(defaults: defaults)
+        let app = SettingsStore(defaults: UserDefaults(suiteName: suite)!)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = KeyboardLaunch(requestID: UUID(), language: .hindiEnglish, hostID: "doc", createdAt: now, context: 42)
+        keyboard.saveKeyboardLaunch(first)
+        XCTAssertEqual(app.keyboardLaunch, first)
+        XCTAssertTrue(first.isFresh(at: now.addingTimeInterval(FlowTiming.launchMaxAge)))
+        XCTAssertFalse(first.isFresh(at: now.addingTimeInterval(FlowTiming.launchMaxAge + 1)), "an old one starts nothing")
+
+        let second = KeyboardLaunch(requestID: UUID(), language: .english, hostID: "doc", createdAt: now)
+        keyboard.saveKeyboardLaunch(second)
+        keyboard.clearKeyboardLaunch(first.requestID)
+        XCTAssertEqual(app.keyboardLaunch, second, "a newer launch stays")
+        keyboard.clearKeyboardLaunch(second.requestID)
+        XCTAssertNil(app.keyboardLaunch)
+
+        keyboard.saveKeyboardLaunch(first)
+        keyboard.reset()
+        XCTAssertNil(keyboard.keyboardLaunch)
+    }
+
+    /// The same place is the same text around the cursor in the same kind of text box; unknown text before the cursor
+    /// matches nothing.
+    func testTheContextDigestTellsTheSamePlaceApart() {
+        let digest = KeyboardLaunch.contextDigest(before: "Hello ", after: nil, traits: "0,4")
+        XCTAssertEqual(digest, KeyboardLaunch.contextDigest(before: "Hello ", after: "", traits: "0,4"))
+        XCTAssertNotEqual(digest, KeyboardLaunch.contextDigest(before: "Hello", after: " ", traits: "0,4"))
+        XCTAssertNotEqual(digest, KeyboardLaunch.contextDigest(before: "Hello ", after: nil, traits: "7,4"))
+        XCTAssertNil(KeyboardLaunch.contextDigest(before: nil, after: "", traits: "0,4"))
     }
 
     func testTheKeyboardReportsFullAccess() {
@@ -478,6 +511,10 @@ final class FlowURLTests: XCTestCase {
         XCTAssertEqual(FlowURL.route(FlowURL.history), .history)
         XCTAssertEqual(FlowURL.route(URL(string: "SpeechToTextLocal://dictate/clipboard")!), .dictateToClipboard)
         XCTAssertNil(FlowURL.route(URL(string: "speechtotextlocal://nowhere")!))
+        let id = UUID()
+        XCTAssertEqual(FlowURL.route(FlowURL.keyboardDictation(id)), .keyboardDictation(id))
+        XCTAssertNil(FlowURL.route(URL(string: "speechtotextlocal://dictate/keyboard")!), "no request, nothing to start")
+        XCTAssertNil(FlowURL.route(URL(string: "speechtotextlocal://dictate/keyboard?id=nope")!))
         XCTAssertNil(FlowURL.route(URL(string: "https://session/start")!))
     }
 }
@@ -523,6 +560,26 @@ final class DictationStatusTests: XCTestCase {
         XCTAssertEqual(pad.display, .dictatingInApp)
         XCTAssertFalse(pad.isOn, "the app's own dictation isn't a session to end")
         XCTAssertEqual(DictationStatus(snapshot: snapshot(.off, session: false), micOn: false, ending: false, now: now).display, .off)
+    }
+
+    /// Nothing the Live Activity shows changes every second while a session waits: it shows the fixed time the
+    /// microphone turns off; only a dictation has a start for the system's running timer.
+    func testAnIdleSessionShowsWhenItTurnsOffAndOnlyADictationAClock() {
+        var idle = snapshot(.ready)
+        idle.expiresAt = now.addingTimeInterval(5 * 60)
+        let waiting = DictationStatus(snapshot: idle, micOn: true, ending: false, now: now)
+        XCTAssertEqual(waiting.expiresAt, now.addingTimeInterval(5 * 60))
+        XCTAssertNil(waiting.dictationStartedAt)
+        var renewed = waiting
+        renewed.updatedAt = now.addingTimeInterval(DictationStatus.renewAfter)
+        XCTAssertTrue(renewed.showsSame(as: waiting), "renewing it changes nothing shown")
+        XCTAssertLessThan(DictationStatus.renewAfter, DictationStatus.staleAfter, "renewed before the control takes it as stale")
+
+        var dictating = snapshot(.listening)
+        dictating.dictation = DictationProgress(requestID: UUID(), hostID: "doc", language: .english, startedAt: now)
+        let listening = DictationStatus(snapshot: dictating, micOn: true, ending: false, now: now)
+        XCTAssertNil(listening.expiresAt)
+        XCTAssertEqual(listening.dictationStartedAt, now)
     }
 
     func testAStatusTheAppStoppedRenewingShowsOff() {

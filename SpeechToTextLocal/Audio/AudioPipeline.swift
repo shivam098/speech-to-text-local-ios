@@ -70,9 +70,10 @@ final class SampleTap: @unchecked Sendable {
 
     var isRecording: Bool { lock.withLock { buffer != nil } }
 
-    /// On the audio thread.
+    /// On the audio thread. With no dictation attached (an idle session) nothing is done: no level, no main-thread
+    /// wake-up, nothing kept.
     func deliver(_ chunk: [Float]) {
-        guard !chunk.isEmpty else { return }
+        guard !chunk.isEmpty, let target = lock.withLock({ buffer }) else { return }
         var sum: Float = 0
         for sample in chunk {
             sum += sample * sample
@@ -81,15 +82,15 @@ final class SampleTap: @unchecked Sendable {
         let rms = (sum / Float(chunk.count)).squareRoot()
         let level = Self.meterLevel(rms: rms)
         let now = ProcessInfo.processInfo.systemUptime
-        let (target, report): (SampleBuffer?, Float?) = lock.withLock {
+        let report: Float? = lock.withLock {
             peak = max(peak, level)
-            guard now - lastLevelAt >= 0.1 else { return (buffer, nil) }
+            guard now - lastLevelAt >= 0.1 else { return nil }
             lastLevelAt = now
             defer { peak = 0 }
-            return (buffer, peak)
+            return peak
         }
 
-        target?.append(chunk)
+        target.append(chunk)
         if let report, let onLevel {
             DispatchQueue.main.async { onLevel(report) }
         }
@@ -126,6 +127,11 @@ protocol AudioSource: AnyObject {
     func stop()
     /// Before each dictation: a test file starts over.
     func rewind()
+}
+
+/// Whether the microphone's tap was idle (no dictation attached) at its last buffer. Only the audio thread uses it.
+private final class IdleGate: @unchecked Sendable {
+    var idle = true
 }
 
 /// The microphone, through AVAudioEngine, converted to 16 kHz mono. Restarted when the route changes (headphones in
@@ -181,9 +187,23 @@ final class MicrophoneSource: AudioSource {
         }
 
         let tap = self.tap
+        let gate = IdleGate()
         input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { buffer, _ in
+            // An idle session keeps the microphone on (that keeps the app ready in the background), but converts and
+            // measures nothing until a dictation is attached.
+            guard let tap, tap.isRecording else {
+                gate.idle = true
+                return
+            }
+
+            if gate.idle {
+                // The audio from before the idle time isn't joined to this dictation's.
+                gate.idle = false
+                converter.reset()
+            }
+
             guard let samples = Self.convert(buffer, with: converter) else { return }
-            tap?.deliver(samples)
+            tap.deliver(samples)
         }
 
         engine.prepare()
@@ -305,7 +325,8 @@ final class FileAudioSource: AudioSource {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(100))
         timer.setEventHandler { [weak self, tap] in
-            guard let self else { return }
+            // As the microphone's: nothing is read while no dictation is attached (each one starts the file over).
+            guard let self, tap.isRecording else { return }
             tap.deliver(self.next(1_600))
         }
 
@@ -398,6 +419,11 @@ final class AudioPipeline {
         #endif
     }
 
+    /// The audio session's I/O buffer: dictation needs no low latency (the words show at pauses), and a longer buffer
+    /// wakes the audio thread several times less often, for as long as a session keeps the microphone on. iOS may
+    /// round it to what the route allows.
+    static let ioBufferDuration: TimeInterval = 0.1
+
     /// Turns the audio session and the input on (if they aren't).
     func start() throws {
         if isRunning {
@@ -412,6 +438,7 @@ final class AudioPipeline {
         }
 
         let session = AVAudioSession.sharedInstance()
+        try? session.setPreferredIOBufferDuration(Self.ioBufferDuration)
         #if DEBUG
         if let url = Self.testAudioURL {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])

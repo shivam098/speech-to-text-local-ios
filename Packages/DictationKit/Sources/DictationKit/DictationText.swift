@@ -168,14 +168,41 @@ public enum KeyRepeat {
 #if canImport(UIKit)
 import UIKit
 
+/// A text box's traits, each read only if the object answers its selector (`responds(to:)`): UIKit's document proxy
+/// raises for one it doesn't, so nothing is read on faith, and `textContentType` (implicitly unwrapped) is never
+/// force-unwrapped. The keyboard also reads them only once it's on screen (`viewDidAppear`, `textDidChange(_:)`): on
+/// iOS 27.2.1 reading `returnKeyType` from `viewWillAppear` raised inside UIKit (`_controllerState`, an unrecognized
+/// selector) and crashed the keyboard.
+public struct TextTraits: Equatable {
+    public var keyboardType: UIKeyboardType?
+    public var returnKeyType: UIReturnKeyType?
+    public var autocapitalizationType: UITextAutocapitalizationType?
+    public var textContentType: UITextContentType?
+    public var isSecureTextEntry: Bool?
+
+    public init(_ traits: UITextInputTraits) {
+        let object = traits as AnyObject
+        func answers(_ selector: Selector) -> Bool { object.responds(to: selector) }
+        keyboardType = answers(#selector(getter: UITextInputTraits.keyboardType)) ? traits.keyboardType : nil
+        returnKeyType = answers(#selector(getter: UITextInputTraits.returnKeyType)) ? traits.returnKeyType : nil
+        autocapitalizationType = answers(#selector(getter: UITextInputTraits.autocapitalizationType))
+            ? traits.autocapitalizationType : nil
+        textContentType = answers(#selector(getter: UITextInputTraits.textContentType))
+            ? traits.textContentType ?? nil : nil
+        isSecureTextEntry = answers(#selector(getter: UITextInputTraits.isSecureTextEntry))
+            ? traits.isSecureTextEntry : nil
+    }
+}
+
 extension FieldInfo {
     /// The text box the keyboard is typing into, from its traits. A secure box is never dictated into (iOS shows
     /// its own keyboard there anyway). Search, address and email boxes get no full stop and no smart formatting.
     /// Return inserts a line only where its key is the plain return key; elsewhere it sends, searches or goes.
     public init(traits: UITextInputTraits) {
+        let traits = TextTraits(traits)
         let keyboard = traits.keyboardType ?? .default
         let returnKey = traits.returnKeyType ?? .default
-        let content = traits.textContentType ?? nil
+        let content = traits.textContentType
         let searchKeyboards: [UIKeyboardType] = [.webSearch, .URL, .emailAddress]
         let searchReturns: [UIReturnKeyType] = [.search, .go, .google, .yahoo, .route]
         let searchContent: [UITextContentType] = [.URL, .emailAddress, .username]

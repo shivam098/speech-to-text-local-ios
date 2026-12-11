@@ -20,6 +20,7 @@ public struct FlowSettings: Equatable, Sendable {
         TextPair("git hub", "GitHub"), TextPair("co-pilot", "Copilot"), TextPair("co pilot", "Copilot"),
     ]
     public static let idleMinuteChoices = [5, 15, 60]
+    public static let defaultIdleMinutes = 5
     public static let maxDictationChoices = [60, 120, 300, 600]
 
     /// English or Hindi + English (typed in Roman letters).
@@ -47,8 +48,9 @@ public struct FlowSettings: Equatable, Sendable {
     public var keepHistory = true
     /// A recording still going after this long is finished and typed, so the mic can't stay on by mistake.
     public var maxDictationSeconds = 600
-    /// A flow session with no dictation for this long ends, and the mic turns off.
-    public var sessionIdleMinutes = 15
+    /// A flow session with no dictation for this long ends, and the mic turns off: the keyboard starts one when it's
+    /// needed, so nobody has to remember to end it.
+    public var sessionIdleMinutes = FlowSettings.defaultIdleMinutes
     /// A tap of haptic feedback when a dictation starts and ends.
     public var haptics = true
     public var onboardingDone = false
@@ -81,9 +83,10 @@ public struct FlowSettings: Equatable, Sendable {
             snippets: snippets.map { (key: $0.from, value: $0.to) })
     }
 
-    /// The idle timeout as one of the offered choices.
+    /// The idle timeout as one of the offered choices (the default for anything else).
     public var sessionIdleSeconds: TimeInterval {
-        let minutes = FlowSettings.idleMinuteChoices.contains(sessionIdleMinutes) ? sessionIdleMinutes : 15
+        let minutes = FlowSettings.idleMinuteChoices.contains(sessionIdleMinutes)
+            ? sessionIdleMinutes : FlowSettings.defaultIdleMinutes
         return TimeInterval(minutes * 60)
     }
 
@@ -105,6 +108,7 @@ public final class SettingsStore: @unchecked Sendable {
     static let keyboardSeenKey = "keyboardSeenAt"
     static let debugAudioFileKey = "debugAudioFile"
     static let keyboardHandledResultsKey = "keyboardHandledResults"
+    static let keyboardLaunchKey = "keyboardLaunch"
     private static let keyboardLanguageChangeKey = "keyboardLanguageChange"
     /// The most handled results remembered: far more than `FlowSnapshot.results` can hold.
     static let maxHandledResults = 50
@@ -203,6 +207,7 @@ public final class SettingsStore: @unchecked Sendable {
         defaults.removeObject(forKey: Self.keyboardFullAccessKey)
         defaults.removeObject(forKey: Self.keyboardSeenKey)
         defaults.removeObject(forKey: Self.keyboardLanguageChangeKey)
+        defaults.removeObject(forKey: Self.keyboardLaunchKey)
     }
 
     // MARK: Written by the keyboard
@@ -266,6 +271,24 @@ public final class SettingsStore: @unchecked Sendable {
         }
         ids.append(requestID.uuidString)
         defaults.set(Array(ids.suffix(Self.maxHandledResults)), forKey: Self.keyboardHandledResultsKey)
+    }
+
+    /// The dictation the keyboard last opened the app for (`KeyboardLaunch`), until that keyboard is done with it.
+    public var keyboardLaunch: KeyboardLaunch? {
+        guard let data = defaults.data(forKey: Self.keyboardLaunchKey) else { return nil }
+        return try? JSONDecoder().decode(KeyboardLaunch.self, from: data)
+    }
+
+    /// Written before the keyboard opens the app, replacing any older one.
+    public func saveKeyboardLaunch(_ launch: KeyboardLaunch) {
+        guard let data = try? JSONEncoder().encode(launch) else { return }
+        defaults.set(data, forKey: Self.keyboardLaunchKey)
+    }
+
+    /// The keyboard is done with this dictation (typed, cancelled or given up): a newer launch is left alone.
+    public func clearKeyboardLaunch(_ requestID: UUID) {
+        guard keyboardLaunch?.requestID == requestID else { return }
+        defaults.removeObject(forKey: Self.keyboardLaunchKey)
     }
 
     // MARK: DEBUG audio input

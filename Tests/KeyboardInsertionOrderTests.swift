@@ -29,8 +29,25 @@ final class KeyboardInsertionOrderTests: XCTestCase {
         keyboard.micTapped()
         XCTAssertEqual(host.before, "Hi 2\n")
         XCTAssertEqual(keyboard.state, .needsFullAccess)
+        XCTAssertEqual(host.opened, [], "no app is opened without Full Access")
         XCTAssertFalse(keyboard.showingHistory)
         XCTAssertNil(keyboard.snapshot)
+    }
+
+    /// iOS 27.2.1 crashed the keyboard (an unrecognized selector raised inside UIKit, under `returnKeyType`) when it
+    /// read the text box's traits from `viewWillAppear`: while appearing it reads nothing of the text box (the model
+    /// isn't attached until `viewDidAppear`).
+    func testTheKeyboardReadsNothingOfTheTextBoxWhileAppearing() {
+        let controller = KeyboardViewController()
+        controller.loadViewIfNeeded()
+        controller.beginAppearanceTransition(true, animated: false)
+        if case .checking = KeyboardModel.shared.state {
+        } else {
+            XCTFail("the text box was read while appearing: \(KeyboardModel.shared.state)")
+        }
+
+        controller.beginAppearanceTransition(false, animated: false)
+        controller.endAppearanceTransition()
     }
 
     func testGlobeIsMountedOutsideModeContentWithSystemTapAndHoldHandler() throws {
@@ -69,6 +86,116 @@ final class KeyboardInsertionOrderTests: XCTestCase {
         XCTAssertNil(keyboard.snapshot)
         keyboard.typeKey("!")
         XCTAssertEqual(host.before, "Keep.!")
+    }
+
+    /// A keyboard on a fresh App Group (temporary folder and defaults), with haptics off.
+    private func makeKeyboard() throws -> (KeyboardModel, FlowMailbox, SettingsStore, cleanUp: () -> Void) {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = URL.cachesDirectory.appendingPathComponent(suite)
+        let store = SettingsStore(defaults: defaults)
+        store.update { $0.haptics = false }
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        return (KeyboardModel(mailbox: mailbox, store: store), mailbox, store, {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        })
+    }
+
+    /// No session: the mic writes the launch to the App Group (this text box, the language, a digest of where the
+    /// cursor is) and asks iOS to open the app at its link, instead of a start in place. If iOS doesn't open it, one
+    /// line says so, the launch is withdrawn and the mic works again.
+    func testWithNoSessionTheMicOpensTheAppForThisDictation() throws {
+        let (keyboard, mailbox, store, cleanUp) = try makeKeyboard()
+        let host = Field()
+        defer {
+            keyboard.detach(host)
+            cleanUp()
+        }
+
+        try mailbox.writeSnapshot(FlowSnapshot(phase: .off, heartbeat: Date()))
+        keyboard.attach(host)
+        XCTAssertEqual(keyboard.state, .noSession)
+        keyboard.micTapped()
+        let launch = try XCTUnwrap(store.keyboardLaunch)
+        XCTAssertEqual(host.opened, [FlowURL.keyboardDictation(launch.requestID)])
+        XCTAssertEqual(launch.hostID, host.hostID)
+        XCTAssertEqual(launch.language, .english)
+        XCTAssertNotNil(launch.context)
+        XCTAssertEqual(keyboard.state.requestID, launch.requestID)
+        XCTAssertFalse(mailbox.receive().contains { $0.kind == .start }, "nothing to start in place")
+
+        keyboard.cancelTapped()
+        XCTAssertNil(store.keyboardLaunch, "✕: withdrawn")
+        host.opens = false
+        keyboard.micTapped()
+        XCTAssertEqual(host.opened.count, 2)
+        XCTAssertEqual(keyboard.state, .noSession)
+        XCTAssertEqual(keyboard.message, KeyboardFlowMachine.openFailedMessage)
+        XCTAssertNil(store.keyboardLaunch)
+        guard case .keyboardDictation(let failed) = try XCTUnwrap(host.opened.last.flatMap(FlowURL.route)) else {
+            return XCTFail("not the keyboard's link: \(host.opened)")
+        }
+        XCTAssertTrue(mailbox.receive().contains { $0.kind == .cancel && $0.requestID == failed }, "withdrawn")
+        XCTAssertTrue(keyboard.state.acceptsMic)
+    }
+
+    /// Back from the app, iOS has given the text box a new identifier. With the same text around the cursor it's the
+    /// same place: the launched dictation's words are typed there, and at ✓ confirmed as typed. Elsewhere (other text
+    /// around the cursor) the text is only offered, as for any dictation started in another text box.
+    func testBackFromTheAppTheLaunchedDictationIsTypedInItsTextBoxOnly() async throws {
+        for sameField in [true, false] {
+            let (keyboard, mailbox, store, cleanUp) = try makeKeyboard()
+            let host = Field()
+            host.before = "Note:"
+            host.after = ""
+            try mailbox.writeSnapshot(FlowSnapshot(phase: .off, heartbeat: Date()))
+            keyboard.attach(host)
+            keyboard.micTapped()
+            let launch = try XCTUnwrap(store.keyboardLaunch)
+            let id = launch.requestID
+
+            // The app is in front and listening; the keyboard comes back with a new identifier.
+            keyboard.detach(host)
+            host.documentIdentifier = UUID()
+            if !sameField {
+                host.before = "Other text"
+            }
+            var snapshot = FlowSnapshot(
+                sessionID: UUID(), phase: .listening, heartbeat: Date(),
+                dictation: DictationProgress(
+                    requestID: id, hostID: launch.hostID, language: .english, startedAt: Date(),
+                    phrases: ["hello there"]),
+                receipts: [FlowReceipt(.start, id)])
+            try mailbox.writeSnapshot(snapshot)
+            keyboard.attach(host)
+            XCTAssertEqual(keyboard.state, .listening(requestID: id))
+
+            keyboard.doneTapped()
+            snapshot.phase = .ready
+            snapshot.dictation = nil
+            snapshot.heartbeat = Date()
+            snapshot.results = [DictationResult(
+                requestID: id, outcome: .text, phrases: ["hello there", "how are you."],
+                text: "Hello there how are you.", hostID: launch.hostID, finishedAt: Date())]
+            try mailbox.writeSnapshot(snapshot)
+            keyboard.attach(host)
+            let delivery = try await acknowledgment(mailbox, id)
+            if sameField {
+                XCTAssertEqual(delivery, .inserted)
+                XCTAssertTrue(host.before.hasPrefix("Note: "), host.before)
+                XCTAssertTrue(host.before.localizedCaseInsensitiveContains("hello there how are you."), host.before)
+                XCTAssertNil(keyboard.pendingInsert)
+                XCTAssertNil(store.keyboardLaunch, "done with it")
+            } else {
+                XCTAssertEqual(delivery, .awaitingInsertion)
+                XCTAssertEqual(host.before, "Other text", "nothing typed in another place")
+                XCTAssertEqual(keyboard.pendingInsert?.requestID, id)
+            }
+
+            keyboard.detach(host)
+            cleanUp()
+        }
     }
 
     func testCaretMoveCannotConfirmAutomaticDelivery() async throws {
@@ -177,7 +304,7 @@ final class KeyboardInsertionOrderTests: XCTestCase {
     }
 
     private final class Field: NSObject, KeyboardHost, UITextDocumentProxy {
-        let documentIdentifier = UUID()
+        var documentIdentifier = UUID()
         var hostID: String? { documentIdentifier.uuidString }
         var textDocumentProxy: UITextDocumentProxy { self }
         var hasFullAccess = true
@@ -185,9 +312,17 @@ final class KeyboardInsertionOrderTests: XCTestCase {
         var after = " Word."
         var attempts: [String] = []
         var onRefusal: (() -> Void)?
+        /// The links the keyboard asked iOS to open, and whether iOS "opens" them.
+        var opened: [URL] = []
+        var opens = true
         var documentContextBeforeInput: String? { before }
         var documentContextAfterInput: String? { after }
         var hasText: Bool { !(before + after).isEmpty }
+
+        func openContainingApp(_ url: URL, completion: @escaping @MainActor (Bool) -> Void) {
+            opened.append(url)
+            completion(opens)
+        }
 
         func insertText(_ text: String) {
             attempts.append(text)

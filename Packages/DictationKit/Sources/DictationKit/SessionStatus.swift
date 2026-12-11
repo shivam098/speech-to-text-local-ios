@@ -11,6 +11,7 @@ extension DictationStatus {
             micOn: micOn,
             sessionStartedAt: snapshot.sessionStartedAt,
             dictationStartedAt: snapshot.sessionID == nil ? nil : snapshot.dictation?.startedAt,
+            expiresAt: snapshot.expiresAt,
             language: snapshot.language,
             modelLabel: snapshot.modelLabel,
             message: snapshot.message,

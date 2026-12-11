@@ -67,6 +67,10 @@ enum Ggml {
 
     private static func setUp(withMetal: Bool) {
         _ = quietWhisperLogs
+        // No residency sets: with them (iOS 18 and later) ggml-metal keeps a thread that wakes every 5 ms for the rest
+        // of the process (requesting residency 200 times a second for 3 minutes after each use), which an app kept
+        // running in the background by a dictation session pays for in battery. Metal works without them, as on iOS 17.
+        setenv("GGML_METAL_NO_RESIDENCY", "1", 0)
         if withMetal {
             _ = ggml_backend_dev_count()
         } else {

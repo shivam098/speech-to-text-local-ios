@@ -14,6 +14,21 @@ enum KeyboardSetup {
     }
 }
 
+/// The app's icon in the app (onboarding, Settings): `ThumbFreeIcon`, the App Store icon's default and dark artwork at
+/// a small size, in the icon's rounded shape.
+struct AppIconImage: View {
+    var size: CGFloat = 64
+
+    var body: some View {
+        Image("ThumbFreeIcon")
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.225, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
 /// The microphone's level as bars that rise and fall around the middle.
 struct LevelMeter: View {
     let level: Float
@@ -88,12 +103,19 @@ struct Card<Content: View>: View {
     }
 }
 
+extension FlowSettings {
+    /// "5 minutes", "1 hour": the idle time as the session's texts say it.
+    static func idleTitle(_ minutes: Int) -> String {
+        minutes == 60 ? "1 hour" : "\(minutes) minutes"
+    }
+}
+
 extension FlowEndReason {
     /// Why the last session ended, for the session card.
     var explanation: String {
         switch self {
         case .user: return "You ended the session. The microphone is off."
-        case .idle: return "The session ended after no dictation for a while. The microphone is off."
+        case .idle: return "The microphone turned off after no dictation for a while. The keyboard's mic turns it on again."
         case .interrupted: return "A call or another app took the microphone, so the session ended."
         case .failed: return "The session couldn't keep the microphone on."
         }

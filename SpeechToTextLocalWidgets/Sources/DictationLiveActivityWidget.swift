@@ -5,7 +5,9 @@ import SwiftUI
 import WidgetKit
 
 /// Shown while a session is on (iOS requires it for recording started by the control), on the Lock Screen and in the
-/// Dynamic Island: the microphone as it is, how long the session has been on, and End.
+/// Dynamic Island: the microphone as it is, how long the dictation has been going (or, while the session waits, when
+/// the microphone turns off by itself), and End. The app updates it only when what it shows changes; the only clock is
+/// the system's own timer, and only during a dictation.
 struct DictationLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: DictationActivityAttributes.self) { context in
@@ -21,7 +23,7 @@ struct DictationLiveActivityWidget: Widget {
                         .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    SessionElapsedText(status: context.state)
+                    SessionTimeText(status: context.state, compact: true)
                         .font(.caption.monospacedDigit())
                         .padding(.trailing, 4)
                 }
@@ -40,8 +42,9 @@ struct DictationLiveActivityWidget: Widget {
                 Image(systemName: DictationStyle.icon(context.state))
                     .foregroundStyle(DictationStyle.accent(context.state))
             } compactTrailing: {
-                SessionElapsedText(status: context.state)
+                SessionTimeText(status: context.state, compact: true)
                     .font(.caption2.monospacedDigit())
+                    .minimumScaleFactor(0.6)
                     .frame(maxWidth: 44)
             } minimal: {
                 Image(systemName: DictationStyle.icon(context.state))
@@ -71,7 +74,7 @@ struct DictationLockScreenView: View {
                 HStack(spacing: 6) {
                     Text(status.title)
                         .font(.headline)
-                    SessionElapsedText(status: status)
+                    SessionTimeText(status: status, compact: false)
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -103,13 +106,22 @@ struct EndSessionButton: View {
     }
 }
 
-struct SessionElapsedText: View {
+/// During a dictation, how long it has been going (the system's timer, which the app never updates); while the session
+/// waits, the fixed time the microphone turns off by itself, so nothing changes every second for a session left on.
+struct SessionTimeText: View {
     let status: DictationStatus
+    let compact: Bool
 
     var body: some View {
-        if let start = status.dictationStartedAt ?? status.sessionStartedAt {
+        if let start = status.dictationStartedAt {
             Text(timerInterval: start...Date.distantFuture, countsDown: false)
                 .multilineTextAlignment(.trailing)
+        } else if let end = status.expiresAt {
+            if compact {
+                Text(end, style: .time)
+            } else {
+                Text("Off at ") + Text(end, style: .time)
+            }
         } else {
             Text("")
         }
@@ -133,6 +145,6 @@ enum DictationStyle {
 
     /// The app updates the Live Activity as the session changes; one it no longer updates (it was stopped) is marked.
     static func detail(_ status: DictationStatus, isStale: Bool) -> String {
-        isStale ? "The session may have stopped. Open Speech To Text Local to check." : status.detail
+        isStale ? "The session may have stopped. Open ThumbFree to check." : status.detail
     }
 }

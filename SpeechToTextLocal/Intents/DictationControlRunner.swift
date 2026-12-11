@@ -18,11 +18,11 @@ enum DictationControlRunner {
         if outcome == .needsForeground {
             // The microphone permission is asked once, with the app on screen.
             guard #available(iOS 26.0, *) else {
-                throw failed("Open Speech To Text Local once to allow the microphone, then use the control.")
+                throw failed("Open ThumbFree once to allow the microphone, then use the control.")
             }
 
             try await intent.continueInForeground(
-                "Open Speech To Text Local to allow the microphone?", alwaysConfirm: false)
+                "Open ThumbFree to allow the microphone?", alwaysConfirm: false)
             outcome = await flow.startSessionFromControl(canPrompt: true)
         }
 
@@ -30,7 +30,7 @@ enum DictationControlRunner {
         case .ready, .stillStarting:
             return
         case .needsForeground:
-            throw failed("Open Speech To Text Local to allow the microphone, then use the control.")
+            throw failed("Open ThumbFree to allow the microphone, then use the control.")
         case .failed(let message):
             throw failed(message)
         }

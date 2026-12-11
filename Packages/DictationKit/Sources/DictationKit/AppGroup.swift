@@ -67,12 +67,19 @@ public enum FlowURL {
 
     public static let history = URL(string: "\(AppGroup.urlScheme)://history")!
 
+    /// The keyboard's mic with no session on: the app turns the microphone on and starts listening for the keyboard's
+    /// dictation `requestID`, if the App Group has that `KeyboardLaunch` (recent) from the keyboard.
+    public static func keyboardDictation(_ requestID: UUID) -> URL {
+        URL(string: "\(AppGroup.urlScheme)://dictate/keyboard?id=\(requestID.uuidString)")!
+    }
+
     public enum Route: Equatable, Sendable {
         case startSession
         case endSession
         case setup
         case history
         case dictateToClipboard
+        case keyboardDictation(UUID)
     }
 
     public static func route(_ url: URL) -> Route? {
@@ -84,6 +91,10 @@ public enum FlowURL {
         case "setup", "onboarding": return .setup
         case "history": return .history
         case "dictate/clipboard", "clipboard": return .dictateToClipboard
+        case "dictate/keyboard":
+            let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first { $0.name == "id" }?.value.flatMap(UUID.init(uuidString:))
+            return id.map(Route.keyboardDictation)
         default: return nil
         }
     }

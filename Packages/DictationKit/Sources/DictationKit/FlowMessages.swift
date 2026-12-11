@@ -146,7 +146,7 @@ public struct DictationResult: Codable, Equatable, Sendable {
         case cancelled
         /// The model failed or is missing (`error` says which).
         case failed
-        /// The keyboard asked to dictate with no session on.
+        /// The keyboard asked to dictate in place with no session on.
         case noSession
     }
 
@@ -332,8 +332,20 @@ public enum FlowTiming {
     public static let heartbeatStaleAfter: TimeInterval = 5
     /// The keyboard waits this long for the app to start recording.
     public static let startAckTimeout: TimeInterval = 3
-    /// The keyboard waits this long for an answer to a ping before it shows the manual session instructions.
+    /// The keyboard waits this long for an answer to a ping before it takes the session as off.
     public static let pingTimeout: TimeInterval = 1.5
+    /// The app starts listening for a keyboard's launch (`KeyboardLaunch`) only this soon after its mic was tapped.
+    public static let launchMaxAge: TimeInterval = 30
+    /// The app waits this long for the microphone (its permission may be asked) before it gives a keyboard's launch up.
+    public static let launchStartTimeout: TimeInterval = 60
+    /// A keyboard still on screen this long after asking iOS to open the app, with no word from the app, says the app
+    /// didn't open.
+    public static let launchOpenTimeout: TimeInterval = 5
+    /// Once the app has read a keyboard's launch, the keyboard waits this long for the dictation to start (the app's
+    /// own `launchStartTimeout` comes first).
+    public static let launchTimeout: TimeInterval = 75
+    /// A keyboard process started later takes up a launch this recent (the longest dictation, plus its writing).
+    public static let launchRestoreWindow: TimeInterval = 15 * 60
     /// The longest the keyboard waits for a transcript (while the app's heartbeat stays fresh).
     public static let resultTimeout: TimeInterval = 120
     /// The longest it waits while the app says it's still transcribing that dictation: Hindi + English accurate reads

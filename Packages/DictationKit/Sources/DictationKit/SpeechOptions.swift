@@ -54,6 +54,10 @@ public struct SpeechModelInfo: Identifiable, Hashable, Codable, Sendable {
     /// The memory the Mac's label asks for (6 GB for English accurate, 8 GB for Hindi + English accurate).
     public let recommendedMemoryGB: Int?
 
+    /// Only whisper.cpp, under the Hindi + English models, can run on the GPU (Metal); the English models run on the
+    /// CPU, or in iOS (English, live).
+    public var canUseGPU: Bool { language == .hindiEnglish }
+
     public init(
         id: String,
         label: String,

@@ -12,7 +12,7 @@ import Foundation
 struct SetDictationSessionIntent: SetValueIntent, AudioRecordingIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Dictation session"
     static let description = IntentDescription(
-        "Turns the flow session's microphone on or off, so the Speech To Text Local keyboard can dictate in any app.")
+        "Turns the flow session's microphone on or off, so the ThumbFree keyboard can dictate in any app.")
     static let isDiscoverable = false
 
     @available(iOS 26.0, *)

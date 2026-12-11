@@ -1,7 +1,8 @@
 import DictationKit
 import SwiftUI
+import ThumbFreeCore
 
-/// The Flow tab: the session (on or off, honestly), the model, and how to dictate with the keyboard.
+/// The Flow tab: the session (on or off, honestly), My words, and how to dictate with the keyboard.
 struct SessionView: View {
     @EnvironmentObject private var flow: FlowController
     @Binding var showSetup: Bool
@@ -17,6 +18,7 @@ struct SessionView: View {
                     }
 
                     SessionCard()
+                    MyWordsCard()
                     if !setupDone {
                         setupCard
                     }
@@ -26,7 +28,7 @@ struct SessionView: View {
                 .padding(16)
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("Speech To Text Local")
+            .navigationTitle("ThumbFree")
             .navigationBarTitleDisplayMode(.inline)
         }
         .onChange(of: scenePhase) { _, phase in
@@ -85,7 +87,7 @@ struct SessionView: View {
                 .font(.headline)
             CheckRow(
                 title: "Add the keyboard",
-                detail: "Settings › General › Keyboard › Keyboards › Add New Keyboard › Speech To Text Local.",
+                detail: "Settings › General › Keyboard › Keyboards › Add New Keyboard › ThumbFree.",
                 done: hasConnected)
             CheckRow(
                 title: "Optional: connect voice features",
@@ -106,12 +108,16 @@ struct SessionView: View {
             Text("Dictate in any app")
                 .font(.headline)
             VStack(alignment: .leading, spacing: 8) {
-                step(1, "Start a session here (or with the Action button: Settings › Action Button › Shortcut › Speech To Text Local).")
-                step(2, "In any app, switch to the Speech To Text Local keyboard with 🌐.")
-                step(3, "Tap the mic and speak. Tap ✓ and the text is typed where your cursor is; ✕ throws it away.")
-                step(4, "EN / HI+EN on the keyboard switches between English and Hindi + English.")
+                step(1, "In any app, switch to the ThumbFree keyboard with 🌐 and tap the mic.")
+                step(2, "If the microphone is off, ThumbFree opens and starts listening. Go back with ◀︎ at the top left (or swipe right along the bottom edge) and keep talking.")
+                step(3, "Tap ✓ and the text is typed where your cursor is; ✕ throws it away.")
+                step(4, "The microphone turns off by itself after \(FlowSettings.idleTitle(flow.settings.sessionIdleMinutes)) without dictation.")
+                step(5, "EN / HI+EN on the keyboard switches between English and Hindi + English.")
             }
             .font(.footnote)
+            Text("Optional: the Action button can turn the microphone on too (Settings › Action Button › Shortcut › ThumbFree › Start dictation session).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -162,28 +168,30 @@ struct SessionCard: View {
                     .foregroundStyle(.secondary)
             }
 
-            if flow.hasSession {
-                idlePicker
-                Button(role: .destructive) {
-                    flow.endSession()
-                } label: {
-                    Text("End session")
-                        .frame(maxWidth: .infinity)
+            idlePicker
+            // Neither is needed (the keyboard turns the microphone on, and it turns off by itself), so both are small.
+            HStack {
+                Spacer()
+                if flow.hasSession {
+                    Button(role: .destructive) {
+                        flow.endSession()
+                    } label: {
+                        Text("End session now")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("session.end")
+                } else {
+                    Button {
+                        flow.startSession()
+                    } label: {
+                        Label("Start session", systemImage: "mic")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(flow.appDictation != nil)
+                    .accessibilityIdentifier("session.start")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .accessibilityIdentifier("session.end")
-            } else {
-                Button {
-                    flow.startSession()
-                } label: {
-                    Label("Start session", systemImage: "mic.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(flow.appDictation != nil)
-                .accessibilityIdentifier("session.start")
             }
         }
     }
@@ -232,7 +240,7 @@ struct SessionCard: View {
                         .foregroundStyle(.orange)
                 }
 
-                Text("Start a session to dictate with the keyboard. While it's on, the microphone stays on and iOS shows its orange dot; only what you say between the keyboard's mic and ✓ becomes text, on this device.")
+                Text("The keyboard's mic turns it on for you. While it's on, iOS shows its orange dot; only what you say between the keyboard's mic and ✓ becomes text, on this device.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             case .starting:
@@ -242,9 +250,11 @@ struct SessionCard: View {
                 Text("Waiting for the keyboard. Nothing is transcribed until you tap its mic.")
                     .font(.subheadline)
                 if let expires = flow.state.expiresAt {
-                    (Text("Ends at ") + Text(expires, style: .time) + Text(" if you don't dictate."))
+                    (Text("The microphone turns off by itself at ") + Text(expires, style: .time)
+                        + Text(" if you don't dictate."))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("session.expires")
                 }
 
                 if let message = flow.state.message {
@@ -350,7 +360,141 @@ struct SessionCard: View {
             }
             .pickerStyle(.segmented)
             .frame(width: 180)
+            .accessibilityIdentifier("session.idle")
         }
+    }
+}
+
+/// My words on the Flow tab, where a first-time user sees them: names and jargon written as listed (and given to the
+/// Hindi + English models as a hint). The same list as Settings › My words.
+struct MyWordsCard: View {
+    @EnvironmentObject private var flow: FlowController
+    @State private var newWords = ""
+    @State private var editing: String?
+    @State private var edited = ""
+
+    var body: some View {
+        Card {
+            HStack(alignment: .firstTextBaseline) {
+                Text("My words")
+                    .font(.headline)
+                    .accessibilityIdentifier("words.title")
+                Spacer()
+                Text("\(words.count) of \(Vocabulary.maxEntries)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("words.count")
+            }
+
+            Text("Names and terms you use, written exactly like this when you say them.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                TextField("Add a word or name", text: $newWords)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .onSubmit(add)
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    .background(
+                        Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityIdentifier("words.new")
+                Button("Add", action: add)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(newWords.trimmingCharacters(in: .whitespaces).isEmpty || full)
+                    .accessibilityIdentifier("words.add")
+            }
+
+            if full {
+                Text("The list is full. Remove a word to add another.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if words.isEmpty {
+                Text("No words yet.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(words, id: \.self) { word in
+                        row(word)
+                        if word != words.last {
+                            Divider()
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            Text("Tap a word to change it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .alert("Change word", isPresented: Binding(
+            get: { editing != nil },
+            set: { if !$0 { editing = nil } })
+        ) {
+            TextField("Word", text: $edited)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityIdentifier("words.edit")
+            Button("Save") {
+                if let word = editing {
+                    flow.replaceWord(word, with: edited)
+                }
+
+                editing = nil
+            }
+            .accessibilityIdentifier("words.save")
+            Button("Cancel", role: .cancel) { editing = nil }
+        } message: {
+            Text("An empty word is removed.")
+        }
+    }
+
+    private var words: [String] { flow.settings.vocabulary }
+
+    private var full: Bool { words.count >= Vocabulary.maxEntries }
+
+    private func row(_ word: String) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                edited = word
+                editing = word
+            } label: {
+                Text(word)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(word)
+            .accessibilityHint("Change this word")
+            .accessibilityIdentifier("words.item")
+
+            Button {
+                flow.removeWord(word)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.red)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove \(word)")
+            .accessibilityIdentifier("words.remove")
+        }
+        .frame(minHeight: 40)
+    }
+
+    private func add() {
+        guard !newWords.trimmingCharacters(in: .whitespaces).isEmpty, !full else { return }
+        flow.addWords(newWords)
+        newWords = ""
     }
 }
 

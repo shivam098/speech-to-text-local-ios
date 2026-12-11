@@ -300,7 +300,7 @@ final class EngineHostTests: XCTestCase {
 
         // Opened later: the setup isn't done again, and the GPU isn't used.
         host.gpu.grant()
-        await host.warmUp()
+        await host.warmUp(allowGPU: true)
         let text = try await host.transcribe(speech, model: hindi, prefersGPU: true, vocabulary: [], maxSeconds: 60)
         XCTAssertEqual(text, "yeh stub engine")
         XCTAssertEqual(calls(engine), ["warmUp false", "load false", "transcribe false"])
@@ -311,11 +311,29 @@ final class EngineHostTests: XCTestCase {
         let host = EngineHost(engine: engine)
         host.gpu.grant()
         async let first: Void = host.preload(english, prefersGPU: false)
-        async let second: Void = host.warmUp()
+        async let second: Void = host.warmUp(allowGPU: false)
         async let third: Void = host.preload(english, prefersGPU: false)
         _ = try await (first, second, third)
         XCTAssertTrue(engine.isWarmedUp)
-        XCTAssertEqual(calls(engine), ["warmUp true", "load false"])
+        XCTAssertEqual(calls(engine), ["warmUp false", "load false"])
+    }
+
+    /// The engine is set up for the GPU (on an iPhone, Metal: shaders compiled, GPU memory) only for a Hindi + English
+    /// dictation in the app, on screen. A session's model (its dictations run on the CPU in the background) and the
+    /// English models (which never use the GPU) set it up for the CPU, even with the app on screen.
+    func testOnlyAHindiEnglishDictationInTheAppSetsTheEngineUpForTheGPU() async throws {
+        for (model, prefersGPU, expected) in [
+            (hindi, false, ["warmUp false", "load false"]),
+            (english, true, ["warmUp false", "load false"]),
+            (hindi, true, ["warmUp true", "load true"]),
+        ] {
+            let engine = WatchingEngine()
+            engine.gpuAvailable = true
+            let host = EngineHost(engine: engine)
+            host.gpu.grant()
+            try await host.preload(model, prefersGPU: prefersGPU)
+            XCTAssertEqual(calls(engine), expected, "\(model.id), prefers the GPU: \(prefersGPU)")
+        }
     }
 
     /// A dictation started while another language's model is loading gets the model it asked for.
@@ -413,6 +431,25 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(buffer.count, 160)
         XCTAssertEqual(buffer.samples(from: 95, to: 105), [1, 1, 1, 1, 1, 2, 2, 2, 2, 2])
         XCTAssertEqual(buffer.samples(from: 150, to: 500).count, 10)
+    }
+
+    /// An idle session keeps the microphone on, but its audio is dropped at once: no level is measured or sent to the
+    /// main thread, and nothing is kept, until a dictation is attached.
+    func testAnIdleSessionsAudioIsNeitherMeteredNorKept() {
+        let tap = SampleTap()
+        var levels = 0
+        tap.onLevel = { _ in levels += 1 }
+        tap.deliver([Float](repeating: 0.5, count: 1_600))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(levels, 0, "no level while idle")
+        XCTAssertFalse(tap.isRecording)
+
+        let dictation = SampleBuffer(maxSeconds: 1)
+        tap.attach(dictation)
+        tap.deliver([Float](repeating: 0.5, count: 1_600))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(levels, 1)
+        XCTAssertEqual(dictation.count, 1_600)
     }
 
     func testTheTapFeedsOnlyTheAttachedDictation() {
@@ -522,9 +559,10 @@ final class FlowControllerTests: XCTestCase {
         flow.drainInbox()
         XCTAssertEqual(flow.lastDelivery?.delivery, .inserted)
         XCTAssertNil(mailbox.readSnapshot()?.result(for: id), "typed: no keyboard is offered it again")
-        // The app is in the background during a session, where iOS allows no GPU work.
+        // The app is in the background during a session, where iOS allows no GPU work: the engine isn't even set up
+        // for the GPU (on screen or not), so no Metal thread runs for the session.
         XCTAssertTrue(engine.calls.contains { $0.call == "transcribe" })
-        XCTAssertFalse(engine.calls.contains { $0.call != "warmUp" && $0.allowGPU }, "\(engine.calls)")
+        XCTAssertFalse(engine.calls.contains { $0.allowGPU }, "\(engine.calls)")
 
         flow.endSession()
         XCTAssertEqual(mailbox.readSnapshot()?.phase, .off)
@@ -808,6 +846,158 @@ final class FlowControllerTests: XCTestCase {
         XCTAssertEqual(flow.lastEnd, .failed)
         XCTAssertEqual(mailbox.readSnapshot()?.message, message)
         XCTAssertFalse(flow.micActive)
+    }
+
+    /// The keyboard's mic opened the app (no session on): with the keyboard's request in the App Group, the session
+    /// turns on and the keyboard's dictation listens at once (no button), for the keyboard's text box and language,
+    /// while the listening screen shows. The keyboard then stops it as one started in place, and its text is its own.
+    @MainActor
+    func testTheKeyboardsLinkTurnsTheMicrophoneOnAndListensAtOnce() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let live = FakeLiveActivity()
+        let flow = makeFlow(liveActivity: live)
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        let id = UUID()
+        store.saveKeyboardLaunch(
+            KeyboardLaunch(requestID: id, language: .hindiEnglish, hostID: "notes", createdAt: Date(), context: 7))
+        XCTAssertFalse(flow.hasSession)
+
+        flow.open(FlowURL.keyboardDictation(id))
+        XCTAssertEqual(flow.pendingRoute, .keyboardDictation(id))
+        try await wait("listening") { mailbox.readSnapshot()?.dictation?.requestID == id }
+        let snapshot = try XCTUnwrap(mailbox.readSnapshot())
+        XCTAssertEqual(snapshot.phase, .listening)
+        XCTAssertEqual(snapshot.dictation?.owner, .keyboard)
+        XCTAssertEqual(snapshot.dictation?.hostID, "notes")
+        XCTAssertEqual(snapshot.dictation?.language, .hindiEnglish)
+        XCTAssertTrue(flow.micActive)
+        XCTAssertTrue(live.isShowing, "a session is on: its Live Activity shows")
+        guard case .listening = flow.keyboardLaunchState else {
+            return XCTFail("\(String(describing: flow.keyboardLaunchState))")
+        }
+        XCTAssertEqual(flow.settings.language, .english, "the dictation's language isn't saved as the preference")
+
+        // The same link again (iOS delivering it twice) starts nothing new.
+        flow.open(FlowURL.keyboardDictation(id))
+        XCTAssertEqual(mailbox.readSnapshot()?.dictation?.requestID, id)
+
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        try mailbox.send(.stop(id))
+        flow.drainInbox()
+        try await wait("the result") { mailbox.readSnapshot()?.result(for: id) != nil }
+        let result = try XCTUnwrap(mailbox.readSnapshot()?.result(for: id))
+        XCTAssertEqual(result.outcome, .text)
+        XCTAssertEqual(result.hostID, "notes")
+        XCTAssertEqual(flow.keyboardLaunchState, .finished(result))
+        XCTAssertTrue(flow.hasSession, "the session stays on for the next dictation in place")
+        XCTAssertEqual(mailbox.readSnapshot()?.phase, .ready)
+
+        try mailbox.send(.ack(id, .inserted))
+        flow.drainInbox()
+        XCTAssertEqual(flow.keyboardLaunchState, .done)
+        // Back in the app later, the listening screen has gone.
+        flow.sceneBecameActive()
+        XCTAssertNil(flow.pendingRoute)
+        XCTAssertNil(flow.keyboardLaunch)
+        flow.endSession()
+    }
+
+    /// Only the keyboard's own recent request starts anything: the link alone (from a web page, say), an old request
+    /// or another request's ID leaves the microphone off.
+    @MainActor
+    func testTheKeyboardsLinkWithoutItsRequestStartsNothing() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let flow = makeFlow()
+        flow.open(FlowURL.keyboardDictation(UUID()))
+        let old = UUID()
+        store.saveKeyboardLaunch(KeyboardLaunch(
+            requestID: old, language: .english, hostID: "notes",
+            createdAt: Date().addingTimeInterval(-FlowTiming.launchMaxAge - 1)))
+        flow.open(FlowURL.keyboardDictation(old))
+        flow.open(FlowURL.keyboardDictation(UUID()))
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(flow.hasSession)
+        XCTAssertFalse(flow.micActive)
+        XCTAssertNil(flow.pendingRoute)
+        XCTAssertNil(flow.keyboardLaunch)
+    }
+
+    /// While a session only waits (the app in the background), nothing is read: no recognition, no voice detection, no
+    /// model call. When it ends by itself, the model is let go.
+    @MainActor
+    func testAnIdleSessionReadsNothingAndLetsTheModelGoWhenItEnds() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3, 1.2, 0.6, 1.2, 0.6]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let engine = WatchingEngine()
+        let flow = makeFlow(engine: engine)
+        flow.startSession()
+        try await wait("the model") { engine.loads.count == 1 && flow.loadedModelID != nil }
+        flow.sceneEnteredBackground()
+        let before = engine.calls.count
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertEqual(engine.calls.count, before, "the engine was called while the session waited: \(engine.calls)")
+        XCTAssertTrue(flow.micActive, "the microphone stays on, ready")
+
+        flow.tick(now: try XCTUnwrap(flow.state.expiresAt))
+        XCTAssertFalse(flow.hasSession)
+        XCTAssertFalse(flow.micActive)
+        try await wait("the model let go") { engine.calls.contains { $0.call == "unload" } }
+        XCTAssertNil(flow.loadedModelID)
+    }
+
+    /// Nobody has to end the session: after the chosen time without a dictation (5 minutes unless changed) it ends by
+    /// itself and the microphone goes off, as checked; a dictation in between restarts the clock.
+    @MainActor
+    func testTheMicrophoneTurnsOffByItselfAfterTheIdleTime() async throws {
+        let audio = root.appendingPathComponent("speech.wav")
+        try Tone.writeWAV(Tone.audio([0.3]), to: audio)
+        UserDefaults.standard.set(audio.path, forKey: "DebugAudioFile")
+        let live = FakeLiveActivity()
+        let flow = makeFlow(liveActivity: live)
+        let mailbox = FlowMailbox(paths: FlowPaths(root: root))
+        let id = UUID()
+        store.saveKeyboardLaunch(KeyboardLaunch(requestID: id, language: .english, hostID: "notes", createdAt: Date()))
+        flow.open(FlowURL.keyboardDictation(id))
+        try await wait("listening") { mailbox.readSnapshot()?.dictation?.requestID == id }
+        try mailbox.send(.cancel(id))
+        flow.drainInbox()
+        let ready = Date()
+        let expires = try XCTUnwrap(flow.state.expiresAt)
+        XCTAssertEqual(expires.timeIntervalSince(ready), 5 * 60, accuracy: 2)
+        XCTAssertTrue(flow.micActive)
+
+        flow.tick(now: expires.addingTimeInterval(-1))
+        XCTAssertTrue(flow.hasSession)
+        flow.tick(now: expires)
+        XCTAssertFalse(flow.hasSession)
+        XCTAssertEqual(flow.lastEnd, .idle)
+        XCTAssertFalse(flow.micActive, "the microphone is off")
+        XCTAssertEqual(mailbox.readSnapshot()?.phase, .off)
+        XCTAssertFalse(live.isShowing)
+        XCTAssertEqual(DictationStatus.load(from: FlowPaths(root: root))?.display, .off)
+    }
+
+    /// My words on the Flow tab: added (several at once, no repeats in any case), changed and removed in the same
+    /// setting Settings › My words shows, and that the dictations use.
+    @MainActor
+    func testMyWordsFromTheFlowTabAreTheSettingsList() {
+        let flow = makeFlow()
+        let defaults = FlowSettings.defaultVocabulary
+        XCTAssertTrue(flow.addWords("Kubernetes, Shivam"))
+        XCTAssertEqual(store.load().vocabulary, defaults + ["Kubernetes", "Shivam"])
+        XCTAssertFalse(flow.addWords("kubernetes"), "already listed")
+        flow.replaceWord("Shivam", with: "Shivam Kumar")
+        flow.removeWord("vibe coding")
+        let expected = defaults.filter { $0 != "vibe coding" } + ["Kubernetes", "Shivam Kumar"]
+        XCTAssertEqual(store.load().vocabulary, expected)
+        XCTAssertEqual(makeFlow().settings.vocabulary, expected, "what Settings reads")
+        flow.replaceWord("Kubernetes", with: " ")
+        XCTAssertFalse(store.load().vocabulary.contains("Kubernetes"), "an empty word is removed")
     }
 
     /// "Start dictation session" finishes once the microphone is on, or fails with the reason.
@@ -1429,6 +1619,7 @@ private final class WatchingEngine: SpeechEngine, @unchecked Sendable {
     }
 
     func unload() async {
+        note("unload", false)
         await stub.unload()
     }
 

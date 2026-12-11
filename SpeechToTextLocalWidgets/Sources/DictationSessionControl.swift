@@ -19,7 +19,7 @@ struct DictationSessionControl: ControlWidget {
             .tint(.orange)
         }
         .displayName("Dictation session")
-        .description("Turns the microphone on so the Speech To Text Local keyboard can dictate in any app. Turn it off to end the session.")
+        .description("Turns the microphone on so the ThumbFree keyboard can dictate in any app. Turn it off to end the session.")
     }
 }
 

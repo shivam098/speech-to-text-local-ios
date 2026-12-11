@@ -15,7 +15,7 @@ struct FlowIntentError: Error, CustomLocalizedStringResourceConvertible {
 struct StartDictationSessionIntent: AppIntent {
     static let title: LocalizedStringResource = "Start dictation session"
     static let description = IntentDescription(
-        "Turns the microphone on so the Speech To Text Local keyboard can dictate in any app.")
+        "Turns the microphone on so the ThumbFree keyboard can dictate in any app.")
     static let openAppWhenRun = true
 
     @available(iOS 26.0, *)
@@ -27,7 +27,7 @@ struct StartDictationSessionIntent: AppIntent {
         case .ready:
             return .result(dialog: "Session on. Go back to your app and tap the keyboard's mic.")
         case .stillStarting:
-            return .result(dialog: "The session is still starting. Check Speech To Text Local, then go back to your app.")
+            return .result(dialog: "The session is still starting. Check ThumbFree, then go back to your app.")
         case .failed(let message):
             throw FlowIntentError(message: message)
         }
@@ -54,9 +54,9 @@ struct EndDictationSessionIntent: AppIntent {
         case .startedAgain:
             return .result(dialog: "The session was started again while it was ending, so it's still on.")
         case .restartRequested:
-            return .result(dialog: "Another start was requested while the session was ending. Check Speech To Text Local for its status.")
+            return .result(dialog: "Another start was requested while the session was ending. Check ThumbFree for its status.")
         case .micStillOn:
-            return .result(dialog: "Session ended, but the microphone is still on. Open Speech To Text Local to check.")
+            return .result(dialog: "Session ended, but the microphone is still on. Open ThumbFree to check.")
         }
     }
 }

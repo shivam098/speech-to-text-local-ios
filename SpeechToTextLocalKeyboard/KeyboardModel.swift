@@ -8,11 +8,15 @@ protocol KeyboardHost: AnyObject {
     var hostID: String? { get }
     var textDocumentProxy: UITextDocumentProxy { get }
     var hasFullAccess: Bool { get }
+    /// Asks iOS to open the app at `url`; `completion` says whether it did.
+    func openContainingApp(_ url: URL, completion: @escaping @MainActor (Bool) -> Void)
 }
 
 /// The keyboard's side of the flow session. It never records (iOS keeps the microphone from keyboards): the app does,
-/// in a flow session, and this sends it start and stop, shows the level and the words, and types the text. One per
-/// extension process, so a dictation survives the keyboard being closed and opened again.
+/// in a flow session, and this sends it start and stop, shows the level and the words, and types the text. With no
+/// session on, the mic key opens the app, which turns the microphone on and starts listening; back here, the keyboard
+/// carries on with that dictation. One per extension process, so a dictation survives the keyboard being closed and
+/// opened again (and a launched one a new process too: `KeyboardLaunch`).
 @MainActor
 final class KeyboardModel: ObservableObject {
     static let shared = KeyboardModel()
@@ -51,8 +55,12 @@ final class KeyboardModel: ObservableObject {
     /// The keyboard's own dictation, typed as it's spoken: what was typed, and where.
     private var typing: (requestID: UUID, live: LiveTyping, insertion: Insertion)?
     private var confirming: [UUID: Insertion] = [:]
+    /// The dictation this keyboard opened the app for, until it's over (also in the App Group, for a keyboard process
+    /// started meanwhile).
+    private var launch: KeyboardLaunch?
     private final class Insertion {
-        let hostID: String
+        /// The text box it types into (moved with a launched dictation's `rebind`, before anything is typed).
+        var hostID: String
         var typed: TypedText?
         var tail: Task<Void, Never>?
         var cancelled = false
@@ -94,6 +102,8 @@ final class KeyboardModel: ObservableObject {
 
     // MARK: The keyboard on screen
 
+    /// The keyboard is on screen (`viewDidAppear`): only from now on is the text box read (its identifier, traits and
+    /// text), never while it's still appearing.
     func attach(_ controller: KeyboardHost) {
         self.controller = controller
         isAttached = true
@@ -130,7 +140,12 @@ final class KeyboardModel: ObservableObject {
         // The text box first, then the snapshot: a dictation that finished while the keyboard was away isn't typed
         // into this text box unless it was started here.
         snapshot = full ? mailbox.readSnapshot() : nil
+        if full {
+            restoreLaunch()
+        }
+
         run(machine.handle(.appeared(hasFullAccess: full, hostID: controller.hostID, snapshot: snapshot, now: Date())))
+        rebindLaunch()
         if showingHistory {
             // History may have changed while the keyboard was away (new dictations, deleted or expired ones).
             loadRecent()
@@ -174,11 +189,58 @@ final class KeyboardModel: ObservableObject {
             run(machine.handle(
                 .appeared(hasFullAccess: full, hostID: host, snapshot: snapshot, now: Date())))
         }
+
+        rebindLaunch()
     }
 
+    /// A keyboard process started while the app was in front for a launch: that dictation is this keyboard's.
+    private func restoreLaunch() {
+        guard launch == nil, let stored = store.keyboardLaunch else { return }
+        let age = Date().timeIntervalSince(stored.createdAt)
+        guard age >= 0, age < FlowTiming.launchRestoreWindow else {
+            store.clearKeyboardLaunch(stored.requestID)
+            return
+        }
+
+        let effects = machine.handle(.restore(stored, now: Date()))
+        // Not taken up (this keyboard is dictating, or was done with it): left for the keyboard that has it.
+        guard machine.state.requestID == stored.requestID else { return }
+        launch = stored
+        run(effects)
+    }
+
+    /// Back from the app, iOS gives the text box the mic was tapped in a new identifier: the same text around the
+    /// cursor in the same kind of text box as at the mic key, with nothing typed yet, shows it's the same place, so the
+    /// dictation types here (once; `KeyboardFlowMachine` allows it only for the dictation it opened the app for).
+    private func rebindLaunch() {
+        guard let launch, let context = launch.context, machine.state.requestID == launch.requestID,
+              machine.ownRequestID == launch.requestID, let controller, controller.hasFullAccess,
+              let host = controller.hostID, host != machine.ownHostID,
+              typing?.insertion.typed == nil, Self.contextDigest(controller.textDocumentProxy) == context
+        else { return }
+        let effects = machine.handle(.rebind(requestID: launch.requestID, hostID: host, now: Date()))
+        if machine.ownHostID == host, let typing, typing.requestID == launch.requestID {
+            // Before its words are typed (`run`), so they go here.
+            typing.insertion.hostID = host
+        }
+
+        run(effects)
+    }
+
+    /// What's before the cursor must be known (an empty text box has nothing); nothing reported after it is nothing.
+    private static func contextDigest(_ proxy: UITextDocumentProxy) -> UInt64? {
+        let box = TextTraits(proxy)
+        let traits = [box.keyboardType?.rawValue, box.returnKeyType?.rawValue, box.autocapitalizationType?.rawValue]
+            .map { $0.map(String.init) ?? "-" }.joined(separator: ",") + "," + (box.textContentType?.rawValue ?? "-")
+        return KeyboardLaunch.contextDigest(
+            before: proxy.documentContextBeforeInput ?? (proxy.hasText ? nil : ""),
+            after: proxy.documentContextAfterInput, traits: traits)
+    }
+
+    /// Only once the keyboard is on screen (`attach` from `viewDidAppear`, `textChanged` from `textDidChange(_:)`).
     private func refreshKeys() {
-        guard let controller else { return }
-        returnKeyTitle = Self.title(for: controller.textDocumentProxy.returnKeyType ?? .default)
+        guard isAttached, let controller else { return }
+        returnKeyTitle = Self.title(for: TextTraits(controller.textDocumentProxy).returnKeyType ?? .default)
     }
 
     private func pollTick() {
@@ -200,10 +262,11 @@ final class KeyboardModel: ObservableObject {
 
     // MARK: Keys
 
+    /// With the session ready the dictation starts here; with none, the app is opened to turn the microphone on.
     func micTapped() {
         notice = nil
         showingHistory = false
-        guard state == .ready, let controller, controller.hasFullAccess else { return }
+        guard isAttached, state.acceptsMic, let controller, controller.hasFullAccess else { return }
         guard let host = controller.hostID else {
             notice = "Select a text field and try again."
             return
@@ -211,13 +274,16 @@ final class KeyboardModel: ObservableObject {
         if host != machine.hostID {
             run(machine.handle(.appeared(
                 hasFullAccess: true, hostID: host, snapshot: mailbox.readSnapshot(), now: Date())))
-            guard state == .ready else { return }
+            guard state.acceptsMic else { return }
+        }
+        // Made before the start, so the typing is ready for the dictation's first words.
+        let field = proxy.map {
+            DictationText.liveTyping(
+                textBefore: $0.documentContextBeforeInput, field: FieldInfo(traits: $0), settings: store.load())
         }
         run(machine.handle(.micTapped(language: language, now: Date())))
-        if let id = machine.ownRequestID, let proxy {
-            typing = (id, DictationText.liveTyping(
-                textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load()),
-                Insertion(hostID: host))
+        if let id = machine.state.requestID, id == machine.ownRequestID, let field {
+            typing = (id, field, Insertion(hostID: host))
             preview = ""
             haptic(.medium)
         }
@@ -265,6 +331,7 @@ final class KeyboardModel: ObservableObject {
     func returnKey() { typeKey("\n") }
 
     func deleteDown() {
+        guard isAttached else { return }
         notice = nil
         invalidateTyped()
         proxy?.deleteBackward()
@@ -310,7 +377,7 @@ final class KeyboardModel: ObservableObject {
     /// it is now (another keyboard may have typed it, or it's too old).
     func insertPending() {
         notice = nil
-        guard let shown = pendingInsert, confirming[shown.requestID] == nil else { return }
+        guard isAttached, let shown = pendingInsert, confirming[shown.requestID] == nil else { return }
         guard let host = controller?.hostID, let proxy else {
             notice = "Select a text field and try again."
             return
@@ -366,7 +433,7 @@ final class KeyboardModel: ObservableObject {
 
     /// Types a dictation from History again, where the cursor is: read in full now, if it's still there.
     func insertHistory(_ excerpt: HistoryExcerpt) {
-        guard let host = controller?.hostID, let proxy else { return }
+        guard isAttached, let host = controller?.hostID, let proxy else { return }
         guard let item = HistoryStore.shared.item(for: excerpt) else {
             notice = "That dictation is no longer in History."
             loadRecent()
@@ -392,6 +459,8 @@ final class KeyboardModel: ObservableObject {
             switch effect {
             case .send(let command):
                 send(command)
+            case .openApp(let launch):
+                openApp(for: launch)
             case .progress(let progress, let own):
                 show(progress, own: own)
             case .deliver(let result, let insert):
@@ -422,6 +491,13 @@ final class KeyboardModel: ObservableObject {
         if message != machine.message {
             message = machine.message
         }
+        if let launch, machine.state.requestID != launch.requestID {
+            // Typed, cancelled or given up: no keyboard takes it up again.
+            self.launch = nil
+            if controller?.hasFullAccess == true {
+                store.clearKeyboardLaunch(launch.requestID)
+            }
+        }
         guard controller?.hasFullAccess == true else { return }
         let choice = store.keyboardLanguage(with: machine.snapshot)
         if let command = choice.command {
@@ -451,6 +527,27 @@ final class KeyboardModel: ObservableObject {
         }
     }
 
+    /// No session: the launch goes to the App Group (the app starts only a recent one it finds there), then iOS is asked
+    /// to open the app. If it doesn't, the keyboard says so in one line.
+    private func openApp(for request: KeyboardLaunch) {
+        var request = request
+        if let proxy {
+            request.context = Self.contextDigest(proxy)
+        }
+
+        launch = request
+        store.saveKeyboardLaunch(request)
+        guard let controller else {
+            run(machine.handle(.launchFailed(now: Date())))
+            return
+        }
+
+        controller.openContainingApp(FlowURL.keyboardDictation(request.requestID)) { [weak self] opened in
+            guard let self, !opened else { return }
+            self.run(self.machine.handle(.launchFailed(now: Date())))
+        }
+    }
+
     /// Text may be typed for a dictation started in `hostID`: the keyboard is on screen, in that text box.
     private func canType(into hostID: String?) -> Bool {
         guard isAttached, let hostID, let controller else { return false }
@@ -460,7 +557,13 @@ final class KeyboardModel: ObservableObject {
     private func show(_ progress: DictationProgress, own: Bool) {
         level = progress.level
         startedAt = progress.startedAt
-        if own, canType(into: progress.hostID), let typing, typing.requestID == progress.requestID {
+        if own, typing == nil, let host = machine.ownHostID, canType(into: host), let proxy {
+            // This keyboard's dictation, taken up by a keyboard process started while the app was in front.
+            typing = (progress.requestID, DictationText.liveTyping(
+                textBefore: proxy.documentContextBeforeInput, field: FieldInfo(traits: proxy), settings: store.load()),
+                Insertion(hostID: host))
+        }
+        if own, canType(into: machine.ownHostID), let typing, typing.requestID == progress.requestID {
             let step = typing.live.update(progress.phrases, progress.partial)
             enqueue(step.type, into: typing.insertion)
             preview = step.pending
@@ -478,7 +581,7 @@ final class KeyboardModel: ObservableObject {
 
         settledResults.formUnion(store.handledResults())
         guard !settledResults.contains(result.requestID) else { return }
-        guard insert, let host = result.hostID, canType(into: host), let proxy else {
+        guard insert, let host = machine.ownHostID, canType(into: host), let proxy else {
             // Kept for an "Insert" chip (`sync`), here or in the text box it was meant for.
             send(.ack(result.requestID, .awaitingInsertion))
             return

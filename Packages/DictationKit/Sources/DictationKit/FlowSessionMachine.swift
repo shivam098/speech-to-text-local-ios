@@ -26,6 +26,10 @@ public enum FlowEvent: Equatable, Sendable {
     /// The microphone is back.
     case resumed(now: Date)
     case command(FlowCommand, from: DictationOwner, now: Date)
+    /// The keyboard's mic opened the app (`FlowURL.keyboardDictation`, its `KeyboardLaunch`): this keyboard start runs
+    /// at once with the session on; otherwise the session is turned on (or its microphone tried again) and it runs
+    /// as soon as the session is ready, or gets a failed result saying why not.
+    case keyboardLaunch(FlowCommand, now: Date)
     case level(Float, now: Date)
     case progress(requestID: UUID, phrases: [String], partial: String, now: Date)
     /// The recorder is done with a dictation (text, nothing, or a failure).
@@ -87,6 +91,13 @@ public struct FlowSessionMachine: Sendable {
         public var owner: DictationOwner { progress.owner }
     }
 
+    /// A keyboard's launch waiting for the session to be ready (`FlowEvent.keyboardLaunch`).
+    public struct PendingLaunch: Equatable, Sendable {
+        public let command: FlowCommand
+        public let since: Date
+        public var requestID: UUID? { command.requestID }
+    }
+
     /// The most keyboard results kept for the keyboards at once.
     static let maxKeptResults = 10
     static let maxReceipts = 16
@@ -111,6 +122,8 @@ public struct FlowSessionMachine: Sendable {
     public private(set) var attempts = 0
     /// The newest start attempt that failed ("Start dictation session" waits for its own attempt, or a newer one).
     public private(set) var startFailure: StartFailure?
+    /// The keyboard's dictation that starts once the session is ready (the keyboard opened the app for it).
+    public private(set) var pendingLaunch: PendingLaunch?
     public var idleTimeout: TimeInterval
     public var maxDictation: TimeInterval
 
@@ -118,7 +131,7 @@ public struct FlowSessionMachine: Sendable {
         language: SpeechLanguage,
         modelLabel: String = "",
         engineName: String = "",
-        idleTimeout: TimeInterval = 15 * 60,
+        idleTimeout: TimeInterval = 5 * 60,
         maxDictation: TimeInterval = 600,
         now: Date
     ) {
@@ -209,29 +222,33 @@ public struct FlowSessionMachine: Sendable {
             heartbeat = now
             lastActivity = now
             message = nil
-            return [.publish(.state)]
+            guard let launch = pendingLaunch else { return [.publish(.state)] }
+            // The dictation the keyboard opened the app for starts now, as if its mic key had just been tapped.
+            pendingLaunch = nil
+            return start(launch.command, from: .keyboard, now: now)
 
         case .sessionFailed(let attempt, let text, let now):
             guard session?.preparing == attempt else { return [] }
             session?.preparing = nil
             heartbeat = now
             startFailure = StartFailure(attempt: attempt, message: text)
+            let launch = rejectPendingLaunch(error: text, now: now)
             if let active, active.owner == .keyboard {
                 // Started again while a dictation was being finished, and the microphone can't be had back: that
                 // dictation's audio is in, so it's still written and delivered; then the session ends with this.
                 session?.failure = text
                 endAfterDictation = .failed
                 if active.stopping {
-                    return [.publish(.state)]
+                    return launch + [.publish(.state)]
                 }
 
                 self.active?.stopping = true
                 lastActivity = now
-                return [.finishRecording(requestID: active.progress.requestID), .publish(.state)]
+                return launch + [.finishRecording(requestID: active.progress.requestID), .publish(.state)]
             }
 
             message = text
-            return end(.failed, now: now)
+            return launch + end(.failed, now: now)
 
         case .endSession(let reason, let now):
             guard session != nil else { return [] }
@@ -274,6 +291,9 @@ public struct FlowSessionMachine: Sendable {
 
         case .command(let command, let owner, let now):
             return handle(command, from: owner, now: now)
+
+        case .keyboardLaunch(let command, let now):
+            return launch(command, now: now)
 
         case .level(let level, let now):
             guard active != nil, active?.stopping == false else { return [] }
@@ -324,6 +344,11 @@ public struct FlowSessionMachine: Sendable {
                 effects.append(.publish(.state))
             }
 
+            if let launch = pendingLaunch, now.timeIntervalSince(launch.since) >= FlowTiming.launchStartTimeout {
+                // The microphone never came (its permission is still being asked, say): the keyboard is told.
+                effects += rejectPendingLaunch(error: "The microphone didn't start in time.", now: now)
+            }
+
             if let active, !active.stopping, now.timeIntervalSince(active.progress.startedAt) >= maxDictation {
                 // The longest dictation: finished and typed, so the mic can't stay on by mistake.
                 self.active?.stopping = true
@@ -363,49 +388,16 @@ public struct FlowSessionMachine: Sendable {
             return [.switchLanguage(wanted), .publish(.state)]
 
         case .start:
-            guard let requestID = command.requestID else { return [.publish(.state)] }
-            if active?.progress.requestID == requestID {
-                // Sent again (the keyboard's retry): it's already recording.
-                return [.publish(.state)]
-            }
-
-            if owner == .keyboard && (session == nil || session?.ready == false || session?.preparing != nil) {
-                let error = session == nil ? nil : "The session is still starting."
-                return reject(
-                    requestID, outcome: session == nil ? .noSession : .failed, error: error, owner: owner, now: now)
-            }
-
-            if let reason = session?.pausedReason {
-                return reject(requestID, outcome: .failed, error: reason, owner: owner, now: now)
-            }
-
-            if let active {
-                let error = active.stopping
-                    ? "Still writing the last dictation."
-                    : active.owner == .app ? "Already dictating in the app." : "Already dictating."
-                return reject(requestID, outcome: .failed, error: error, owner: owner, now: now)
-            }
-
-            var effects: [FlowEffect] = []
-            if let wanted = command.language, wanted != language {
-                language = wanted
-                effects.append(.switchLanguage(wanted))
-            }
-
-            active = Active(
-                progress: DictationProgress(
-                    requestID: requestID, hostID: command.hostID, language: language, startedAt: now, owner: owner),
-                stopping: false)
-            lastActivity = now
-            effects.append(.beginRecording(requestID: requestID, language: language))
-            if session != nil {
-                effects.append(.publish(.state))
-            }
-
-            return effects
+            return start(command, from: owner, now: now)
 
         case .stop:
             guard let requestID = command.requestID else { return [.publish(.state)] }
+            if pendingLaunch?.requestID == requestID {
+                // ✓ before the microphone was on: nothing was heard.
+                pendingLaunch = nil
+                return reject(requestID, outcome: .empty, error: nil, owner: .keyboard, now: now)
+            }
+
             // A keyboard can only stop its own dictations; the app can stop any.
             if let active, active.progress.requestID == requestID, owner == .app || active.owner == .keyboard {
                 if active.stopping {
@@ -421,6 +413,11 @@ public struct FlowSessionMachine: Sendable {
             return keyboardResults.contains { $0.requestID == requestID } ? [.publish(.result)] : [.publish(.state)]
 
         case .cancel:
+            if let requestID = command.requestID, pendingLaunch?.requestID == requestID {
+                pendingLaunch = nil
+                return reject(requestID, outcome: .cancelled, error: nil, owner: .keyboard, now: now)
+            }
+
             guard let requestID = command.requestID, let active, active.progress.requestID == requestID,
                   owner == .app || active.owner == .keyboard else {
                 return [.publish(.state)]
@@ -451,6 +448,96 @@ public struct FlowSessionMachine: Sendable {
 
             return effects
         }
+    }
+
+    /// A dictation starts, if it can: one at a time, and the keyboard's only with the session ready.
+    private mutating func start(_ command: FlowCommand, from owner: DictationOwner, now: Date) -> [FlowEffect] {
+        guard let requestID = command.requestID else { return [.publish(.state)] }
+        if active?.progress.requestID == requestID {
+            // Sent again (the keyboard's retry): it's already recording.
+            return [.publish(.state)]
+        }
+
+        if owner == .keyboard && (session == nil || session?.ready == false || session?.preparing != nil) {
+            let error = session == nil ? nil : "The session is still starting."
+            return reject(
+                requestID, outcome: session == nil ? .noSession : .failed, error: error, owner: owner, now: now)
+        }
+
+        if let reason = session?.pausedReason {
+            return reject(requestID, outcome: .failed, error: reason, owner: owner, now: now)
+        }
+
+        if let active {
+            let error = active.stopping
+                ? "Still writing the last dictation."
+                : active.owner == .app ? "Already dictating in the app." : "Already dictating."
+            return reject(requestID, outcome: .failed, error: error, owner: owner, now: now)
+        }
+
+        var effects: [FlowEffect] = []
+        if let wanted = command.language, wanted != language {
+            language = wanted
+            effects.append(.switchLanguage(wanted))
+        }
+
+        active = Active(
+            progress: DictationProgress(
+                requestID: requestID, hostID: command.hostID, language: language, startedAt: now, owner: owner),
+            stopping: false)
+        lastActivity = now
+        effects.append(.beginRecording(requestID: requestID, language: language))
+        if session != nil {
+            effects.append(.publish(.state))
+        }
+
+        return effects
+    }
+
+    /// The keyboard opened the app to dictate (`FlowEvent.keyboardLaunch`). The same link again changes nothing.
+    private mutating func launch(_ command: FlowCommand, now: Date) -> [FlowEffect] {
+        guard command.kind == .start, let requestID = command.requestID else { return [] }
+        heartbeat = now
+        if active?.progress.requestID == requestID || pendingLaunch?.requestID == requestID
+            || keyboardResults.contains(where: { $0.requestID == requestID }) {
+            return [.publish(.state)]
+        }
+
+        if let session, session.ready, session.preparing == nil, session.pausedReason == nil, active == nil {
+            return handle(command, from: .keyboard, now: now)
+        }
+
+        // Read: its keyboard knows the app has it while the microphone turns on.
+        receipts.append(FlowReceipt(.start, requestID))
+        if receipts.count > Self.maxReceipts {
+            receipts.removeFirst(receipts.count - Self.maxReceipts)
+        }
+
+        if let active {
+            // Never at the cost of the dictation on now (the pad's audio is kept).
+            let error = active.stopping
+                ? "Still writing the last dictation."
+                : active.owner == .app ? "Already dictating in the app." : "Already dictating."
+            return reject(requestID, outcome: .failed, error: error, owner: .keyboard, now: now)
+        }
+
+        // A newer launch replaces one still waiting (its keyboard was put away, then the mic tapped again).
+        var effects: [FlowEffect] = []
+        if let older = pendingLaunch?.requestID {
+            pendingLaunch = nil
+            effects += reject(older, outcome: .cancelled, error: nil, owner: .keyboard, now: now)
+        }
+
+        pendingLaunch = PendingLaunch(command: command, since: now)
+        // Turned on, or its microphone tried again (paused); one already starting is waited for.
+        return effects + handle(.startSession(now: now))
+    }
+
+    /// The keyboard's launch won't start (the microphone didn't, or the session ended): its keyboard gets the reason.
+    private mutating func rejectPendingLaunch(error: String, now: Date) -> [FlowEffect] {
+        guard let requestID = pendingLaunch?.requestID else { return [] }
+        pendingLaunch = nil
+        return reject(requestID, outcome: .failed, error: error, owner: .keyboard, now: now)
     }
 
     /// The app started again (it was closed, or it crashed): the keyboard results its last snapshot (`previous`) still
@@ -492,11 +579,12 @@ public struct FlowSessionMachine: Sendable {
     /// Never with a keyboard dictation on: its audio is in, so it's finished and delivered first (`endAfterDictation`).
     /// The app's own dictation goes on without the session.
     private mutating func end(_ reason: FlowEndReason, now: Date) -> [FlowEffect] {
+        let launch = rejectPendingLaunch(error: "The session ended before the microphone was on.", now: now)
         let failure = session?.failure
         session = nil
         endAfterDictation = nil
         lastActivity = now
         message = reason == .failed ? failure ?? message : nil
-        return [.tearDownSession(reason), .publish(.state)]
+        return launch + [.tearDownSession(reason), .publish(.state)]
     }
 }
