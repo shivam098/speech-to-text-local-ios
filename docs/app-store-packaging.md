@@ -1,16 +1,18 @@
-# Public iOS distribution audit — updated 2026-12-06
+# Public iOS distribution audit — updated 2026-12-11
 
-**Hold submission.** The keyboard now types without Full Access and no longer launches its container. The unsigned
-Release archive retains iPhone, iPad, all five profiles and Silero VAD. Banafo expressly describes the bundled
-older Kroko ONNX weights as **non-commercial only**. No App Store redistribution clearance has been established.
-Neither tests nor an archive establish signed provisioning, App Privacy answers or App Review acceptance.
+**English, live no longer bundles Banafo's Kroko model.** It now runs Apple's on-device dictation model
+(`DictationTranscriber` with `SpeechAnalyzer`, iOS 26+), which is part of iOS, so the app distributes no
+non-commercial model weights. The signed Release IPA keeps iPhone, iPad, all five profiles and Silero VAD; see
+[English, live on Apple's dictation model](#english-live-on-apples-dictation-model). Neither tests nor an archive
+establish App Privacy answers or App Review acceptance.
 
 Original packaging audit base: `28c8cc2`. Keyboard review work: isolated checkout based on `42fb0ba`.
 
 ## What the app would distribute
 
-[`scripts/models.tsv`](../scripts/models.tsv) is the per-file record of URL, size and SHA-256. All 17 files in the
-built app matched it: **1,833,313,849 bytes**. For the four GitHub release mirrors below, each digest also matched
+[`scripts/models.tsv`](../scripts/models.tsv) is the per-file record of URL, size and SHA-256. All 11 files in the
+signed app matched it: **1,754,620,705 bytes** (17 files / 1,833,313,849 bytes before the six Kroko and punctuation
+files were removed). For the four GitHub release mirrors below, each digest also matched
 the release's `SHA256SUMS.txt`; for the two Hugging Face downloads it matched the file at the cited revision.
 A matching hash identifies the bytes, not a license grant.
 
@@ -18,16 +20,14 @@ A matching hash identifies the bytes, not a license grant.
 |---|---|---|
 | `en-parakeet-110m` · 4 files | [NVIDIA 110M card](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m/blob/431a349f3051ab85c22b9b7a2741b5fe77065665/README.md) specifies **CC BY 4.0**. [Mirror notice](https://github.com/shivam098/thumbfree-mac/releases/download/models-parakeet-110m-1/NOTICE.txt) identifies the k2-fsa ONNX/int8 TDT-head export and NVIDIA copyright. | Commercial sharing permitted subject to attribution, license link, change indication and no added restrictions. Preserve the export credit. |
 | `en-parakeet-0.6b` · 4 files | [NVIDIA v2 card](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2/blob/c00e38779b028d48624b08ab3d9909952db43901/README.md) explicitly allows commercial/non-commercial use under **CC BY 4.0**. [Exact int8 export](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/blob/84b478d541cdbf0c296a7ab5f1e20a6f8f998114/README.md) credits NVIDIA and sherpa-onnx. | Same conditions. The exporter's Apache software license does not relicense the weights. |
-| `en-kroko-live` · 6 files | The archived encoder/decoder/joiner ONNX and tokens match all four `en_` entries in [Banafo's original tree](https://huggingface.co/Banafo/Kroko-ASR/tree/de5691bd6bc42533dd620fca38ee09edb96b8e29) by size and SHA-256. [Banafo's README, line 22](https://huggingface.co/Banafo/Kroko-ASR/blob/de5691bd6bc42533dd620fca38ee09edb96b8e29/README.md#L22) expressly distinguishes its newer CC BY-SA `.data` models from the older **non-commercial-only `.onnx`**. | The [downstream mirror's CC BY-SA claim](https://github.com/shivam098/thumbfree-mac/releases/download/models-kroko-en-live-1/NOTICE.txt) and the [2025-08-06 sherpa rehost](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06/tree/572aaf4e2e0c603c3fc2a574d096e755a178faa1) do **not** relicense these files. No App Store redistribution clearance established. The two [Edge-Punct-Casing punctuation files](https://huggingface.co/frankyoujian/Edge-Punct-Casing/blob/bde453bde24b544f38ffdd56398bfadcd22ce935/README.md) are separate, Apache-2.0, and renamed without changing content. |
+| `en-apple-live` · no files | Apple's on-device dictation model, part of iOS 26 and later; the app includes no model files for it. [`DictationTranscriber`](https://developer.apple.com/documentation/speech/dictationtranscriber) uses the same models as system dictation. Apple: SpeechAnalyzer [transcriber modules don't send audio to Apple's servers](https://developer.apple.com/documentation/speech/asking-permission-to-use-speech-recognition), so no speech recognition permission is requested. | Not available before iOS 26 (the picker shows "Needs iOS 26") or in the Simulator. If iOS lacks the English model, loading asks iOS to install it once from Apple. |
 | `hinglish-swift` · 1 file | [Oriserve Swift card](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Swift/blob/cd0d4d013062d542569135460a79025337df1982/README.md) declares **Apache-2.0**. [Release](https://github.com/shivam098/windows-voice-assistant/releases/tag/models-hinglish-swift-1): Whisper-base fine-tune, converted to ggml/q8_0, not retrained. | Commercial redistribution subject to Apache notice/license and modification requirements; retain the OpenAI MIT notice for the bundled Whisper assets. Both license texts from the release are present in the app. |
 | `hinglish-apex` · 1 file | [Oriserve Apex card](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Apex/blob/f3214eed20b4e4d4144e739982d911f87b9cb223/README.md) declares **Apache-2.0**. [Release](https://github.com/shivam098/windows-voice-assistant/releases/tag/models-hinglish-apex-1): Whisper-large-v3-turbo fine-tune, converted to ggml/q8_0, not retrained. | Same obligations; the Apex release independently supplies the Apache and OpenAI MIT texts, both present in the app. |
 
 **Common asset:** `ggml-silero-v6.2.0.bin` (885,098 bytes). The [ggml VAD release files](https://huggingface.co/ggml-org/whisper-vad/tree/9ffd54a1e1ee413ddf265af9913beaf518d1639b) identify the exact digest even though the download URL uses `main`. The text of [Silero's v6.2 MIT license](https://github.com/snakers4/silero-vad/blob/be95df9152c0d7618fa1edfeb296fc3dae32376f/LICENSE), including its copyright notice, is in the app.
 
-**Publisher gate:** Obtain authorization covering the exact bundled Kroko weights and intended Store delivery;
-do not infer it from a rehost, attribution, a free price or the later `.data` model. For the separate CC BY Parakeet
-models, assess the Store terms, EULA and delivery protections against the license's restriction on additional terms
-or technological measures. No rights determination, model substitution or profile removal was made here.
+**Publisher gate:** For the CC BY Parakeet models, assess the Store terms, EULA and delivery protections against the
+license's restriction on additional terms or technological measures. No rights determination was made here.
 
 ## Software notices in the shipping artifact
 
@@ -42,14 +42,35 @@ independently generated inventory of the iOS binary. Retain the notices and ensu
 files were byte-identical in `SpeechToTextLocal.app/OfflineSpeech_OfflineSpeech.bundle/Notices/` and the package:
 `whisper-NOTICE.txt`, `SherpaOnnxC-NOTICE.txt`, and the corrected `models-NOTICE.txt`. The model notice is a
 checked-in SwiftPM copy resource, not generated by `fetch-engines.sh --notices` (that generates the engine notices).
-The rearchived model notice is 6,418 bytes, SHA-256 `30ec63d3458c889c7427d9668e08e28f533e5cad3e153f6da3795f0f01b6cdab`.
+The model notice in the signed IPA is 5,185 bytes, SHA-256 `8af5e01edcd66116c179d74d3ae509208d9987962002c822d9a739933c44c39d`.
 Settings → Acknowledgements uses `OfflineSpeechEngine.notices` → `OfflineSpeechNotices.text`; no network needed.
-The model notice now distinguishes the two Kroko components and credits the exports. The full Apache text in the
-sherpa notice and OpenAI MIT text in the model notice match both Oriserve releases (ignoring boundary whitespace
-and line endings). Neither extension embeds models or engine frameworks.
+The model notice says English, live uses Apple's model, with no Kroko or punctuation files, and credits the
+exports. The full Apache text in the sherpa notice and OpenAI MIT text in the model notice match both Oriserve
+releases (ignoring boundary whitespace and line endings). Neither extension embeds models or engine frameworks.
 
 Separately, [`DictationKit/Package.swift`](../Packages/DictationKit/Package.swift) identifies its vendored
 `ThumbFreeCore` source as `shivam098/thumbfree-mac` at `2da48f5`. The engine notices are not an app-wide license.
+
+## English, live on Apple's dictation model
+
+Commit `64fa3581cd53cc0f93f38b84c0f006a301143619` (2026-12-11).
+
+- **Same 16 synthetic clips as the Kroko qualification**, through the app's own `AppleDictationRecognizer` source
+  compiled for macOS 27 with Apple's real model (it doesn't run in the iOS Simulator). 100 ms chunks in real time,
+  one session per clip as the recorder opens one stream per phrase: **14/16 exact** (10 core: 8, 6 holdout: 6), 3
+  word edits in 122 words (Kroko: 15/16, 1 edit). Every first and last word right, both questions keep "?", all
+  names and "PDF" exact; first words on screen after 0.6 s of audio (Kroko 1.5 s); the last words settle 0.03–0.10 s
+  after the audio ends. Misses: "a quarterly report", "pool request", "sent" (Kroko also "sent").
+- The 38.5 s package clip, cut at its 0.7 s pauses as the recorder does: 8 punctuated sentences, WER 3.9 %. One
+  session over all 38.5 s runs sentences together, which the recorder's pause splitting avoids.
+- In the Simulator (iPhone 17 Pro, iOS 26.5): package tests 47 (3 English, live skipped: the model doesn't run
+  there), app tests 51/51, DictationKit 92/92 on macOS; system E2E **18 passed, 0 failed, 3 skipped**
+  (`testModel2EnglishLive` by design, `test9AppShortcuts` unsigned build, iPad rotation on an iPhone).
+- Signed IPA (Apple Distribution, three bundles) passed the entitlement/profile audit. A scan of every file in it by
+  SHA-256 and name found none of the four Kroko or two punctuation files. `Speech.framework` is weak-linked, so the
+  app still launches on iOS 17–25.
+- **Still needed on an iPhone:** English, live in the pad and with the keyboard in another app (the app dictates in
+  the background), a real microphone, and the first-use model install on a device without the English model.
 
 ## Keyboard review behavior
 
@@ -150,5 +171,5 @@ No disk-space, active-keyboard, tracking, global-defaults or vendor-purpose reas
   their sources, dimensions and hashes. The older 1206 × 2622 screenshots are QA only. No final artwork or upload.
 
 **Remaining release gates:** signed physical-device Full Access off/on, networking off, globe tap/hold during
-recording, real microphone, background/lock-screen control and accurate-model memory; distribution signing and
-validation; publisher's rights decision for the exact models, App Privacy/export answers and App Review. No upload.
+recording, real microphone, English, live on an iPhone, background/lock-screen control and accurate-model memory;
+App Privacy/export answers and App Review. Distribution signing and the IPA audit passed (see above). No upload.
