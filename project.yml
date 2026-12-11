@@ -8,7 +8,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "3"
     DEVELOPMENT_LANGUAGE: en
 packages:
   # The flow session, the app <-> keyboard messages, settings, History and the Mac's text pipeline (ThumbFreeCore).
@@ -43,6 +43,8 @@ targets:
       properties:
         CFBundleDisplayName: ThumbFree
         CFBundleShortVersionString: $(MARKETING_VERSION)
+        # Only Apple's OS encryption is used (owner-approved export answer: none of the algorithms).
+        ITSAppUsesNonExemptEncryption: false
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         STTPrivacyPolicyURL: $(STT_PRIVACY_POLICY_URL)
         # A flow session keeps the app running in the background with the microphone on, as a voice recorder does.
