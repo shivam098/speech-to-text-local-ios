@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- generated-by: app-walkthroughs -->
+  <title>ThumbFree</title>
+  <meta name="description" content="Private voice typing with its own keyboard: English and Hindi + English, your own words, and every word recognized on the iPhone.">
+  <style>
+    :root { color-scheme: light dark; font: 110%/1.6 system-ui, sans-serif; }
+    body { max-width: 44rem; margin: auto; padding: 1.5rem 1.25rem 3rem; }
+    h1, h2 { line-height: 1.2; } h2 { margin-top: 2rem; }
+    nav { margin-bottom: 2rem; } a { text-underline-offset: .15em; }
+  </style>
+  <style id="walkthrough-style">
+    .walkthrough video { width: 100%; aspect-ratio: 16 / 9; border-radius: 12px; background: #000; display: block; }
+    .walkthrough ol { display: flex; flex-wrap: wrap; gap: .35rem; list-style: none; padding: 0; margin: .75rem 0 0; }
+    .walkthrough button { font: inherit; font-size: .85rem; padding: .2rem .65rem; border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); background: transparent; color: inherit; cursor: pointer; }
+    .walkthrough button span { opacity: .65; margin-right: .3rem; font-variant-numeric: tabular-nums; }
+    .walkthrough .note { font-size: .85rem; opacity: .75; }
+    .app-title { display: flex; align-items: center; gap: .9rem; }
+    .app-title img { width: 64px; height: 64px; border-radius: 22.37%; }
+  </style>
+</head>
+<body>
+<header><strong>ThumbFree</strong><nav aria-label="Product pages"><a href="privacy/">Privacy policy</a> · <a href="support/">Support</a> · <a href="https://shivam098.github.io/phone-memory-assistant/apps/">All apps</a></nav></header>
+<main>
+  <h1 class="app-title"><img src="media/icon.png" alt="">ThumbFree</h1>
+  <p>Private voice typing with its own keyboard: English and Hindi + English, your own words, and every word recognized on the iPhone.</p>
+  <!-- walkthrough:start -->
+  <section class="walkthrough" id="walkthrough">
+    <h2>Walkthrough</h2>
+    <video id="walkthrough-video" controls preload="none" playsinline poster="media/thumbfree-walkthrough-poster.jpg">
+      <source src="media/thumbfree-walkthrough.mp4" type="video/mp4">
+      <track kind="captions" src="media/thumbfree-walkthrough.vtt" srclang="en" label="English">
+      <a href="media/thumbfree-walkthrough.mp4">Download the walkthrough (MP4)</a>
+    </video>
+    <ol aria-label="Chapters"><li><button type="button" data-video="walkthrough-video" data-seek="4.7"><span>0:05</span>Add the keyboard once</button></li><li><button type="button" data-video="walkthrough-video" data-seek="18.0"><span>0:18</span>Your words, spelled right</button></li><li><button type="button" data-video="walkthrough-video" data-seek="31.2"><span>0:31</span>Talk in any app</button></li><li><button type="button" data-video="walkthrough-video" data-seek="41.2"><span>0:41</span>The mic opens the app</button></li><li><button type="button" data-video="walkthrough-video" data-seek="56.7"><span>0:57</span>Speak the way you talk</button></li><li><button type="button" data-video="walkthrough-video" data-seek="70.4"><span>1:10</span>Built in, on device</button></li></ol>
+    <p class="note">1:22, recorded in the iOS Simulator from commit <code>32e84b7</code>. A synthetic voice file stands in for the microphone. English · Live uses Apple’s model, which doesn’t run in the Simulator, so English · Fast is shown.</p>
+  </section>
+  <p><a href="https://shivam098.github.io/phone-memory-assistant/apps/">All apps</a></p>
+  <!-- walkthrough:end -->
+</main>
+<script>
+document.querySelectorAll('.walkthrough [data-seek]').forEach(b => b.addEventListener('click', () => {
+  const v = document.getElementById(b.dataset.video); v.currentTime = +b.dataset.seek; v.play();
+}));
+</script>
+</body>
+</html>
